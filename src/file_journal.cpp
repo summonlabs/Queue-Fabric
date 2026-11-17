@@ -6,9 +6,12 @@
 #ifdef _MSC_VER
 #define _CRT_SECURE_NO_WARNINGS
 #endif
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <vector>
 
 #include "qf/bytes.hpp"
@@ -427,7 +430,31 @@ Status FileJournal::rewrite(std::span<const JournalRecord> records) {
   std::fclose(impl_->file);
   impl_->file = nullptr;
   std::error_code rename_error;
-  std::filesystem::rename(temp_path, impl_->config.path, rename_error);
+  // While a reader has the journal open (an inspection, an antivirus or
+  // indexing scan) the replacing rename fails on Windows until the reader
+  // closes the file, so it is retried for a bounded time (about 2 s) instead
+  // of failing the compaction. A directory in the way is not transient and
+  // fails at once.
+  for (int attempt = 0;; ++attempt) {
+    std::filesystem::rename(temp_path, impl_->config.path, rename_error);
+    if (!rename_error) {
+      break;
+    }
+#if defined(_WIN32)
+    // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION.
+    std::error_code kind;
+    const bool transient = rename_error.category() == std::system_category() &&
+                           (rename_error.value() == 5 || rename_error.value() == 32 ||
+                            rename_error.value() == 33) &&
+                           !std::filesystem::is_directory(impl_->config.path, kind);
+#else
+    const bool transient = false;
+#endif
+    if (!transient || attempt >= 100) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
   if (rename_error) {
     impl_->file = std::fopen(impl_->config.path.c_str(), "rb+");
     return Status{Code::internal, "atomic journal replacement failed"};

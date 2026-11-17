@@ -4,10 +4,12 @@
 //
 // Durability: journalling, crash simulation, torn tails, integrity failures,
 // compaction and restart semantics.
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "qf/fabric.hpp"
@@ -350,6 +352,38 @@ QF_TEST(durability, shutdown_stops_accepting_and_preserves_committed_state) {
   }
   Fixture restarted{{}, journal_path, nullptr, false};
   const auto record = restarted.fabric->queue_record(queue);
+  QF_REQUIRE(record.ok());
+  QF_CHECK(record.value().lifecycle == Lifecycle::active);
+}
+
+QF_TEST(durability, compaction_waits_for_a_reader_to_close) {
+  const std::string directory = qftest::scratch_directory("compact-reader");
+  const std::string journal_path = directory + "/fabric.qfjournal";
+  QueueId active{};
+  bool reader_opened = false;
+  bool compacted = false;
+  {
+    Fixture fixture{{}, journal_path};
+    active = fixture.activate_queue("q-reader-a");
+    {
+      // Another tool reading the journal (an inspection, a scan) holds it open
+      // while compaction replaces it, and closes it shortly after.
+      std::ifstream reader(journal_path, std::ios::binary);
+      reader_opened = reader.is_open();
+      auto& fabric = *fixture.fabric;
+      std::thread writer([&fabric, &compacted] { compacted = fabric.compact().ok(); });
+      std::this_thread::sleep_for(std::chrono::milliseconds(300));
+      reader.close();
+      writer.join();
+    }
+    // The journal keeps accepting work after the compaction.
+    (void)fixture.declare_queue("q-reader-b");
+  }
+  QF_CHECK(reader_opened);
+  // The compaction is not lost because a reader had the journal open for a moment.
+  QF_CHECK(compacted);
+  Fixture restarted{{}, journal_path, nullptr, false};
+  const auto record = restarted.fabric->queue_record(active);
   QF_REQUIRE(record.ok());
   QF_CHECK(record.value().lifecycle == Lifecycle::active);
 }

@@ -49,8 +49,11 @@ function(qf_apply_strict target)
   if(QF_SANITIZE_ADDRESS)
     if(MSVC)
       # The MSVC ASan runtime is linked through the compiler's default library
-      # directives; link.exe does not accept the switch itself.
-      target_compile_options(${target} PRIVATE /fsanitize=address)
+      # directives; link.exe does not accept the switch itself. Debug
+      # information is required: without it MSVC warns C5072, which /WX turns
+      # into an error, so the sanitized build did not compile.
+      target_compile_options(${target} PRIVATE /fsanitize=address /Zi)
+      target_link_options(${target} PRIVATE /INCREMENTAL:NO /DEBUG)
     else()
       target_compile_options(${target} PRIVATE -fsanitize=address -fno-omit-frame-pointer)
       target_link_options(${target} PRIVATE -fsanitize=address)

@@ -352,3 +352,11 @@ QF_TEST(adversarial, occupancy_from_a_foreign_publisher_is_refused_when_replayed
   auto refused = fixture.fabric->ingest_occupancy(fixture.context(), stale);
   QF_CHECK_CODE(refused, Code::malformed_input);
 }
+
+QF_TEST(adversarial, a_second_listener_cannot_take_a_listening_port) {
+  auto first = TcpListener::bind("127.0.0.1", 0, 8);
+  QF_REQUIRE(first.ok());
+  auto second = TcpListener::bind("127.0.0.1", first.value().port(), 8);
+  // Two coordinators must never share one listening port: the second bind fails.
+  QF_CHECK(!second.ok());
+}

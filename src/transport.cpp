@@ -339,7 +339,14 @@ Result<TcpListener> TcpListener::bind(std::string_view host, std::uint16_t port,
       continue;
     }
     const int reuse = 1;
+#if defined(_WIN32)
+    // SO_REUSEADDR on Windows lets a second socket bind a port that is still
+    // listening; exclusive use makes that second bind fail instead.
+    ::setsockopt(raw, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&reuse),
+                 sizeof(reuse));
+#else
     ::setsockopt(raw, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+#endif
     if (::bind(raw, entry->ai_addr, static_cast<socket_length_t>(entry->ai_addrlen)) != 0) {
       failure = Status{Code::internal, last_socket_error()};
       close_handle(static_cast<std::intptr_t>(raw));
