@@ -52,6 +52,11 @@ DrainAssessment assess_drain(const DrainState& drain,
   if (backend.backend != live_backend->backend || backend.backend_incarnation != live_backend->incarnation) {
     return DrainAssessment{false, Code::stale_incarnation, "drain-evidence-backend-incarnation-superseded"};
   }
+  // A report dated before the request belongs to an earlier attempt. Zero means
+  // that the backend did not state a time.
+  if (backend.observed_at != 0 && backend.observed_at < drain.requested_at) {
+    return DrainAssessment{false, Code::drain_incomplete, "drained-report-precedes-drain-request"};
+  }
   if (!drain.evidence.occupancy_zero_observed) {
     return DrainAssessment{false, Code::drain_incomplete, "no-zero-occupancy-observation"};
   }
@@ -67,7 +72,10 @@ DrainAssessment assess_drain(const DrainState& drain,
   if (occupancy.observed_at < drain.requested_at) {
     return DrainAssessment{false, Code::drain_incomplete, "zero-occupancy-observation-precedes-drain-request"};
   }
-  if (policy.max_age > 0 && occupancy_age(now, occupancy.observed_at) > policy.max_age) {
+  if (observation_ahead_of_clock(now, occupancy.observed_at, policy)) {
+    return DrainAssessment{false, Code::stale_occupancy, "zero-occupancy-observation-ahead-of-clock"};
+  }
+  if (occupancy_age(now, occupancy.observed_at) > effective_freshness_window(policy)) {
     return DrainAssessment{false, Code::stale_occupancy, "zero-occupancy-observation-is-stale"};
   }
   return DrainAssessment{true, Code::ok, "drain-evidence-complete-and-verifiable"};

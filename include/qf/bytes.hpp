@@ -126,7 +126,13 @@ class ByteReader {
     return value;
   }
 
-  [[nodiscard]] bool get_bool() noexcept { return get_u8() != 0u; }
+  [[nodiscard]] bool get_bool() noexcept {
+    const std::uint8_t value = get_u8();
+    if (value > 1u) {
+      failed_ = true;
+    }
+    return value == 1u;
+  }
 
   [[nodiscard]] std::uint16_t get_u16() noexcept {
     if (!ensure(2)) {

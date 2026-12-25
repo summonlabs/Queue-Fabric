@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "qf/occupancy.hpp"
 
+#include <limits>
+
 namespace qf {
 
 const char* to_string(Freshness value) noexcept {
@@ -23,16 +25,41 @@ Nanos occupancy_age(Nanos now, Nanos observed_at) noexcept {
   if (observed_at >= now) {
     return 0;
   }
+  constexpr Nanos kOldest = std::numeric_limits<Nanos>::max();
+  if (observed_at < 0 && now > kOldest + observed_at) {
+    return kOldest;
+  }
   return now - observed_at;
+}
+
+Nanos effective_freshness_window(const OccupancyPolicy& policy) noexcept {
+  if (policy.max_age <= 0 || policy.max_age > limits::kMaxFreshnessWindowNanos) {
+    return limits::kMaxFreshnessWindowNanos;
+  }
+  return policy.max_age;
+}
+
+bool observation_ahead_of_clock(Nanos now, Nanos observed_at, const OccupancyPolicy& policy) noexcept {
+  if (observed_at <= now) {
+    return false;
+  }
+  if (policy.max_future_skew <= 0) {
+    return true;
+  }
+  if (now > std::numeric_limits<Nanos>::max() - policy.max_future_skew) {
+    return false;
+  }
+  return observed_at > now + policy.max_future_skew;
 }
 
 namespace {
 
 // Invalidations that record why evidence stopped being authoritative are
-// sticky: only new evidence clears them.
+// sticky: only new evidence clears them. That includes a lost class binding,
+// which leaves the queue generation of the observation unchanged.
 bool is_sticky(Freshness reason) noexcept {
   return reason == Freshness::stale_restart || reason == Freshness::stale_epoch ||
-         reason == Freshness::stale_backend;
+         reason == Freshness::stale_backend || reason == Freshness::stale_generation;
 }
 
 }  // namespace
@@ -50,14 +77,10 @@ Freshness classify_freshness(const OccupancyState& state,
   if (policy.require_generation_match && state.queue_generation != current_generation) {
     return Freshness::stale_generation;
   }
-  if (state.observed_at > now) {
-    const Nanos ahead = state.observed_at - now;
-    if (policy.max_future_skew <= 0 || ahead > policy.max_future_skew) {
-      return Freshness::future_timestamp;
-    }
+  if (observation_ahead_of_clock(now, state.observed_at, policy)) {
+    return Freshness::future_timestamp;
   }
-  const Nanos age = occupancy_age(now, state.observed_at);
-  if (policy.max_age > 0 && age > policy.max_age) {
+  if (occupancy_age(now, state.observed_at) > effective_freshness_window(policy)) {
     return Freshness::stale_age;
   }
   return Freshness::fresh;

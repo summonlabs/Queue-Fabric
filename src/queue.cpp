@@ -24,7 +24,7 @@ void QueueRecord::remember(const AttemptMemo& entry, std::size_t capacity) {
       return;
     }
   }
-  if (memo.size() >= capacity) {
+  while (memo.size() >= capacity) {
     memo.erase(memo.begin());
   }
   memo.push_back(entry);

@@ -71,8 +71,18 @@ struct OccupancyState {
   }
 };
 
-/// Age of an observation, saturated at zero if the clock went backwards.
+/// Age of an observation, saturated at zero if the clock went backwards and at
+/// the largest representable age for an observation dated in the distant past.
 [[nodiscard]] Nanos occupancy_age(Nanos now, Nanos observed_at) noexcept;
+
+/// Freshness window that is really applied: the configured one, but never longer
+/// than limits::kMaxFreshnessWindowNanos. A window that is not set is bounded by
+/// the same limit, so evidence always ages out.
+[[nodiscard]] Nanos effective_freshness_window(const OccupancyPolicy& policy) noexcept;
+
+/// True when an observation is dated further ahead of the clock than the policy
+/// allows. Without an allowance every future date is too far ahead.
+[[nodiscard]] bool observation_ahead_of_clock(Nanos now, Nanos observed_at, const OccupancyPolicy& policy) noexcept;
 
 /// Classifies freshness without mutating state. The current generation is the
 /// queue generation that is authoritative right now; a sample bound to any

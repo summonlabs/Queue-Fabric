@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "qf/transport.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <mutex>
@@ -17,9 +18,10 @@
 #include <arpa/inet.h>
 #include <cerrno>
 #include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <sys/select.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -39,9 +41,8 @@ using socket_length_t = socklen_t;
 using socket_handle_t = int;
 #endif
 
-std::once_flag g_network_once;
+std::mutex g_network_mutex;
 bool g_network_ok = false;
-std::string g_network_error = "network subsystem was never initialised";
 
 void close_handle(std::intptr_t handle) noexcept {
   if (handle == kInvalidHandle) {
@@ -55,18 +56,43 @@ void close_handle(std::intptr_t handle) noexcept {
 #endif
 }
 
-void initialize_network() {
+/// Child processes must not inherit a socket: it would stay open after this
+/// process closed it or died, and the peer would never see the loss.
+void keep_private(socket_handle_t raw) noexcept {
 #ifdef _WIN32
-  WSADATA data{};
-  const int rc = WSAStartup(MAKEWORD(2, 2), &data);
-  if (rc != 0) {
-    g_network_error = "WSAStartup failed";
-    g_network_ok = false;
-    return;
-  }
+  ::SetHandleInformation(reinterpret_cast<HANDLE>(raw), HANDLE_FLAG_INHERIT, 0);
+#else
+  ::fcntl(raw, F_SETFD, FD_CLOEXEC);
 #endif
-  g_network_ok = true;
-  g_network_error.clear();
+}
+
+void set_blocking(socket_handle_t raw, bool blocking) noexcept {
+#ifdef _WIN32
+  u_long mode = blocking ? 0 : 1;
+  ::ioctlsocket(raw, static_cast<long>(FIONBIO), &mode);
+#else
+  const int flags = ::fcntl(raw, F_GETFL, 0);
+  ::fcntl(raw, F_SETFL, blocking ? (flags & ~O_NONBLOCK) : (flags | O_NONBLOCK));
+#endif
+}
+
+/// Waits until the socket has input or the time is over.
+bool wait_readable(std::intptr_t handle, std::uint32_t timeout_ms) noexcept {
+#ifdef _WIN32
+  fd_set read_set;
+  FD_ZERO(&read_set);
+  FD_SET(static_cast<socket_handle_t>(handle), &read_set);
+  timeval timeout{};
+  timeout.tv_sec = static_cast<long>(timeout_ms / 1000u);
+  timeout.tv_usec = static_cast<long>((timeout_ms % 1000u) * 1000u);
+  return ::select(0, &read_set, nullptr, nullptr, &timeout) > 0;
+#else
+  // poll has no upper bound for the descriptor number, unlike select.
+  pollfd entry{};
+  entry.fd = static_cast<socket_handle_t>(handle);
+  entry.events = POLLIN;
+  return ::poll(&entry, 1, static_cast<int>(std::min<std::uint32_t>(timeout_ms, 0x7FFFFFFFu))) > 0;
+#endif
 }
 
 std::string last_socket_error() {
@@ -79,10 +105,17 @@ std::string last_socket_error() {
 
 bool would_block() noexcept {
 #ifdef _WIN32
-  const int error = WSAGetLastError();
-  return error == WSAEWOULDBLOCK || error == WSAETIMEDOUT;
+  return WSAGetLastError() == WSAEWOULDBLOCK;
 #else
-  return errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR;
+  return errno == EWOULDBLOCK || errno == EAGAIN;
+#endif
+}
+
+bool interrupted() noexcept {
+#ifdef _WIN32
+  return false;
+#else
+  return errno == EINTR;
 #endif
 }
 
@@ -112,14 +145,26 @@ std::string describe_peer(const sockaddr_storage& address) {
 ITransport::~ITransport() = default;
 
 Status network_init() {
-  std::call_once(g_network_once, initialize_network);
-  if (!g_network_ok) {
-    return Status{Code::unsupported, g_network_error};
+  std::lock_guard<std::mutex> lock(g_network_mutex);
+  if (g_network_ok) {
+    return Status{};
   }
+#ifdef _WIN32
+  WSADATA data{};
+  if (WSAStartup(MAKEWORD(2, 2), &data) != 0) {
+    return Status{Code::unsupported, "WSAStartup failed"};
+  }
+#endif
+  g_network_ok = true;
   return Status{};
 }
 
 void network_shutdown() {
+  std::lock_guard<std::mutex> lock(g_network_mutex);
+  if (!g_network_ok) {
+    return;
+  }
+  g_network_ok = false;
 #ifdef _WIN32
   WSACleanup();
 #endif
@@ -179,6 +224,7 @@ Result<TcpTransport> TcpTransport::connect(std::string_view host, std::uint16_t 
       failure = Status{Code::internal, last_socket_error()};
       continue;
     }
+    keep_private(raw);
     if (::connect(raw, entry->ai_addr, static_cast<socket_length_t>(entry->ai_addrlen)) == 0) {
       sockaddr_storage local{};
       socket_length_t local_length = static_cast<socket_length_t>(sizeof(local));
@@ -213,7 +259,7 @@ Status TcpTransport::send(std::span<const std::byte> data) {
     const auto sent = ::send(static_cast<socket_handle_t>(handle_), data.data() + offset, chunk, MSG_NOSIGNAL);
 #endif
     if (sent <= 0) {
-      if (would_block()) {
+      if (would_block() || interrupted()) {
         continue;
       }
       return Status{Code::internal, last_socket_error()};
@@ -222,6 +268,37 @@ Status TcpTransport::send(std::span<const std::byte> data) {
     bytes_sent_ += static_cast<std::uint64_t>(sent);
   }
   return Status{};
+}
+
+Result<std::size_t> TcpTransport::send_some(std::span<const std::byte> data) {
+  if (!open()) {
+    return Status{Code::internal, "transport is closed"};
+  }
+  if (data.empty()) {
+    return std::size_t{0};
+  }
+  const std::size_t chunk = std::min<std::size_t>(data.size(), 1u << 20);
+  const auto raw = static_cast<socket_handle_t>(handle_);
+#ifdef _WIN32
+  set_blocking(raw, false);
+  const int sent = ::send(raw, reinterpret_cast<const char*>(data.data()), static_cast<int>(chunk), 0);
+  const int error = sent < 0 ? WSAGetLastError() : 0;
+  set_blocking(raw, true);
+  WSASetLastError(error);
+#else
+  auto sent = ::send(raw, data.data(), chunk, MSG_NOSIGNAL | MSG_DONTWAIT);
+  while (sent < 0 && interrupted()) {
+    sent = ::send(raw, data.data(), chunk, MSG_NOSIGNAL | MSG_DONTWAIT);
+  }
+#endif
+  if (sent < 0) {
+    if (would_block()) {
+      return std::size_t{0};
+    }
+    return Status{Code::internal, last_socket_error()};
+  }
+  bytes_sent_ += static_cast<std::uint64_t>(sent);
+  return static_cast<std::size_t>(sent);
 }
 
 Result<std::size_t> TcpTransport::receive(std::span<std::byte> buffer) {
@@ -235,11 +312,15 @@ Result<std::size_t> TcpTransport::receive(std::span<std::byte> buffer) {
   const int received = ::recv(static_cast<socket_handle_t>(handle_), reinterpret_cast<char*>(buffer.data()),
                               static_cast<int>(buffer.size()), 0);
 #else
-  const auto received = ::recv(static_cast<socket_handle_t>(handle_), buffer.data(), buffer.size(), 0);
+  auto received = ::recv(static_cast<socket_handle_t>(handle_), buffer.data(), buffer.size(), 0);
+  while (received < 0 && interrupted()) {
+    received = ::recv(static_cast<socket_handle_t>(handle_), buffer.data(), buffer.size(), 0);
+  }
 #endif
   if (received < 0) {
     if (would_block()) {
-      return std::size_t{0};
+      // Zero bytes would mean that the peer closed the connection.
+      return Status{Code::busy, "no data has arrived"};
     }
     return Status{Code::internal, last_socket_error()};
   }
@@ -251,18 +332,7 @@ bool TcpTransport::readable(std::uint32_t timeout_ms) const {
   if (!open()) {
     return true;
   }
-  fd_set read_set;
-  FD_ZERO(&read_set);
-  FD_SET(static_cast<socket_handle_t>(handle_), &read_set);
-  timeval timeout{};
-  timeout.tv_sec = static_cast<long>(timeout_ms / 1000u);
-  timeout.tv_usec = static_cast<long>((timeout_ms % 1000u) * 1000u);
-#ifdef _WIN32
-  const int rc = ::select(0, &read_set, nullptr, nullptr, &timeout);
-#else
-  const int rc = ::select(static_cast<int>(handle_) + 1, &read_set, nullptr, nullptr, &timeout);
-#endif
-  return rc > 0;
+  return wait_readable(handle_, timeout_ms);
 }
 
 void TcpTransport::close() noexcept {
@@ -338,6 +408,7 @@ Result<TcpListener> TcpListener::bind(std::string_view host, std::uint16_t port,
       failure = Status{Code::internal, last_socket_error()};
       continue;
     }
+    keep_private(raw);
     const int reuse = 1;
 #if defined(_WIN32)
     // SO_REUSEADDR on Windows lets a second socket bind a port that is still
@@ -358,6 +429,9 @@ Result<TcpListener> TcpListener::bind(std::string_view host, std::uint16_t port,
       close_handle(static_cast<std::intptr_t>(raw));
       continue;
     }
+    // A connection that is gone again before it is accepted must not leave the
+    // caller waiting inside accept.
+    set_blocking(raw, false);
     sockaddr_storage local{};
     socket_length_t local_length = static_cast<socket_length_t>(sizeof(local));
     std::uint16_t bound_port = port;
@@ -382,26 +456,20 @@ Result<TcpTransport> TcpListener::accept(std::uint32_t timeout_ms) {
   if (!open()) {
     return Status{Code::internal, "listener is closed"};
   }
-  fd_set read_set;
-  FD_ZERO(&read_set);
-  FD_SET(static_cast<socket_handle_t>(handle_), &read_set);
-  timeval timeout{};
-  timeout.tv_sec = static_cast<long>(timeout_ms / 1000u);
-  timeout.tv_usec = static_cast<long>((timeout_ms % 1000u) * 1000u);
-#ifdef _WIN32
-  const int ready = ::select(0, &read_set, nullptr, nullptr, &timeout);
-#else
-  const int ready = ::select(static_cast<int>(handle_) + 1, &read_set, nullptr, nullptr, &timeout);
-#endif
-  if (ready <= 0) {
+  if (!wait_readable(handle_, timeout_ms)) {
     return Status{Code::not_found, "no pending connection"};
   }
   sockaddr_storage remote{};
   socket_length_t remote_length = static_cast<socket_length_t>(sizeof(remote));
   const auto raw = ::accept(static_cast<socket_handle_t>(handle_), reinterpret_cast<sockaddr*>(&remote), &remote_length);
   if (raw == static_cast<socket_handle_t>(kInvalidHandle)) {
+    if (would_block() || interrupted()) {
+      return Status{Code::not_found, "no pending connection"};
+    }
     return Status{Code::internal, last_socket_error()};
   }
+  keep_private(raw);
+  set_blocking(raw, true);
   return TcpTransport::adopt(static_cast<std::intptr_t>(raw), describe_peer(remote));
 }
 

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "qf/worker.hpp"
 
+#include <algorithm>
 #include <utility>
 #include <vector>
 
@@ -26,6 +27,15 @@ struct WorkerClient::Impl {
 
   Status send(const Message& message);
   Result<Message> await(MessageType expected);
+  /// Decodes the next message that has already arrived. False when more bytes
+  /// are needed, or when the stream was given up and the connection is closed.
+  bool next_message(Message& message);
+  /// Waits for bytes and hands them to the decoder.
+  Status receive_more();
+  Status poll();
+  /// Gives the connection up: after a failed exchange the stream position and
+  /// the outcome of the request are unknown.
+  Status lose(Status reason);
   Status handle_notice(const Message& message);
 };
 
@@ -43,12 +53,78 @@ Status WorkerClient::Impl::send(const Message& message) {
     return Status{Code::capacity_exceeded, "frame exceeds the configured bound"};
   }
   const Status sent = transport.send(encoded);
-  if (sent.ok()) {
-    ++frames_sent;
-  } else {
-    last_error = sent;
+  if (!sent.ok()) {
+    return lose(sent);
   }
+  ++frames_sent;
   return sent;
+}
+
+Status WorkerClient::Impl::lose(Status reason) {
+  transport.close();
+  admitted = false;
+  last_error = std::move(reason);
+  return last_error;
+}
+
+bool WorkerClient::Impl::next_message(Message& message) {
+  auto frame = decoder.next();
+  if (!frame.ok()) {
+    if (frame.status().code() != Code::not_found) {
+      ++frames_rejected;
+      lose(frame.status());
+    }
+    return false;
+  }
+  ++frames_received;
+  auto decoded = decode_message(frame.value().payload);
+  if (!decoded.ok() || static_cast<std::uint16_t>(decoded.value().type) != frame.value().type ||
+      decoded.value().sequence != frame.value().sequence) {
+    // It may have been the awaited answer, which will not come a second time.
+    ++frames_rejected;
+    lose(Status{Code::malformed_input, "coordinator message could not be decoded"});
+    return false;
+  }
+  message = std::move(decoded.value());
+  return true;
+}
+
+Status WorkerClient::Impl::receive_more() {
+  const std::size_t room = limits::kMaxFramePayloadBytes + kFrameHeaderBytes - decoder.buffered();
+  std::vector<std::byte> buffer(std::clamp<std::size_t>(config.receive_buffer_bytes, 1, room));
+  const auto received = transport.receive(buffer);
+  if (!received.ok()) {
+    return received.status().code() == Code::busy ? Status{} : lose(received.status());
+  }
+  if (received.value() == 0) {
+    return lose(Status{Code::not_found, "coordinator closed the connection"});
+  }
+  const Status pushed = decoder.push(std::span<const std::byte>(buffer.data(), received.value()));
+  return pushed.ok() ? pushed : lose(pushed);
+}
+
+Status WorkerClient::Impl::poll() {
+  Status outcome{};
+  while (transport.open()) {
+    Message message{};
+    while (next_message(message)) {
+      const Status notice = handle_notice(message);
+      if (!notice.ok() && outcome.ok()) {
+        outcome = notice;
+      }
+    }
+    if (!transport.open()) {
+      return last_error;
+    }
+    if (!transport.readable(0)) {
+      return outcome;
+    }
+    const Status received = receive_more();
+    if (!received.ok()) {
+      return received;
+    }
+  }
+  return Status{Code::not_found, "connection is closed"};
 }
 
 Status WorkerClient::Impl::handle_notice(const Message& message) {
@@ -68,46 +144,28 @@ Status WorkerClient::Impl::handle_notice(const Message& message) {
 }
 
 Result<Message> WorkerClient::Impl::await(MessageType expected) {
-  std::vector<std::byte> buffer(config.receive_buffer_bytes);
+  if (!transport.open()) {
+    return Status{Code::not_found, "connection closed before a response arrived"};
+  }
   for (;;) {
-    if (!transport.open()) {
-      return Status{Code::not_found, "connection closed before a response arrived"};
-    }
-    auto received = transport.receive(buffer);
-    if (!received.ok()) {
-      last_error = received.status();
-      return received.status();
-    }
-    if (received.value() == 0) {
-      transport.close();
-      return Status{Code::not_found, "coordinator closed the connection"};
-    }
-    const Status pushed = decoder.push(std::span<const std::byte>(buffer.data(), received.value()));
-    if (!pushed.ok()) {
-      return pushed;
-    }
-    for (;;) {
-      auto frame = decoder.next();
-      if (!frame.ok()) {
-        if (frame.status().code() == Code::not_found) {
-          break;
-        }
-        ++frames_rejected;
-        return frame.status();
+    Message message{};
+    while (next_message(message)) {
+      if (message.type == expected) {
+        return message;
       }
-      ++frames_received;
-      auto decoded = decode_message(frame.value().payload);
-      if (!decoded.ok()) {
-        ++frames_rejected;
-        continue;
-      }
-      if (decoded.value().type == expected) {
-        return decoded.value();
-      }
-      const Status notice = handle_notice(decoded.value());
-      if (!notice.ok() && decoded.value().type == MessageType::error_message) {
+      const Status notice = handle_notice(message);
+      // A stale epoch is only ever reported for an earlier heartbeat; every
+      // other error answers the request.
+      if (!notice.ok() && notice.code() != Code::stale_epoch) {
         return notice;
       }
+    }
+    if (!transport.open()) {
+      return last_error;
+    }
+    const Status received = receive_more();
+    if (!received.ok()) {
+      return received;
     }
   }
 }
@@ -128,6 +186,7 @@ Status WorkerClient::connect() {
   impl_->transport.set_no_delay();
   impl_->transport.set_keepalive();
   impl_->decoder.reset();
+  impl_->admitted = false;
   return Status{};
 }
 
@@ -163,6 +222,14 @@ Status WorkerClient::publish(const std::vector<OccupancySample>& samples) {
   if (samples.empty() || samples.size() > limits::kMaxOccupancyBatch) {
     return Status{Code::out_of_range, "occupancy batch size is out of range"};
   }
+  if (impl_->config.role != Role::worker) {
+    return Status{Code::authority_denied, "a monitor may not publish"};
+  }
+  // A batch has no answer: notice a connection the coordinator already closed.
+  const Status pending = impl_->poll();
+  if (!impl_->transport.open()) {
+    return pending;
+  }
   Message message{};
   message.type = MessageType::occupancy_batch;
   message.sequence = static_cast<std::uint32_t>(impl_->sequence.value());
@@ -171,11 +238,16 @@ Status WorkerClient::publish(const std::vector<OccupancySample>& samples) {
 }
 
 Status WorkerClient::send_heartbeat() {
+  const Status pending = impl_->poll();
+  if (!impl_->transport.open()) {
+    return pending;
+  }
   Message message{};
   message.type = MessageType::heartbeat;
   message.sequence = static_cast<std::uint32_t>(impl_->sequence.value());
   message.heartbeat.sequence = impl_->sequence;
-  message.heartbeat.epoch = impl_->config.epoch;
+  // The epoch may have advanced since admission.
+  message.heartbeat.epoch = impl_->admitted ? impl_->coordinator_epoch : impl_->config.epoch;
   return impl_->send(message);
 }
 
@@ -191,6 +263,9 @@ Result<MutationResponse> WorkerClient::send_mutation(const MutationRequest& requ
   auto response = impl_->await(MessageType::mutation_response);
   if (!response.ok()) {
     return response.status();
+  }
+  if (response.value().mutation_response.attempt != request.attempt) {
+    return impl_->lose(Status{Code::conflict, "response belongs to another attempt"});
   }
   return response.value().mutation_response;
 }
@@ -218,7 +293,7 @@ Status WorkerClient::send_shutdown(std::string_view reason) {
   return impl_->send(message);
 }
 
-Status WorkerClient::poll() { return Status{}; }
+Status WorkerClient::poll() { return impl_->poll(); }
 
 void WorkerClient::close() noexcept {
   if (impl_ != nullptr) {

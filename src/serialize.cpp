@@ -3,9 +3,24 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "qf/serialize.hpp"
 
+#include <algorithm>
+#include <cstddef>
+
 namespace qf {
 
 namespace {
+
+/// Reads an enumerator; a value the type does not define clears `defined`.
+template <class Enum>
+Enum checked_enum(std::uint64_t raw, Enum last, bool& defined) noexcept {
+  if (raw > static_cast<std::uint64_t>(last)) {
+    defined = false;
+    return Enum{};
+  }
+  return static_cast<Enum>(raw);
+}
+
+constexpr Applicability kAllApplicability = Applicability::stale | Applicability::fenced;
 
 void put_provenance(ByteWriter& writer, const Provenance& provenance) {
   writer.put_u64(provenance.publisher.value());
@@ -98,7 +113,7 @@ void put_occupancy_state(ByteWriter& writer, const OccupancyState& state) {
   writer.put_i64(state.age);
 }
 
-OccupancyState get_occupancy_state(ByteReader& reader) {
+OccupancyState get_occupancy_state(ByteReader& reader, bool& defined) {
   OccupancyState state{};
   state.present = reader.get_bool();
   state.bytes = reader.get_u64();
@@ -108,7 +123,7 @@ OccupancyState get_occupancy_state(ByteReader& reader) {
   state.epoch = Epoch::from_value(reader.get_u64());
   state.provenance = get_provenance(reader);
   state.queue_generation = Generation::from_value(reader.get_u64());
-  state.freshness = static_cast<Freshness>(reader.get_u8());
+  state.freshness = checked_enum(reader.get_u8(), Freshness::stale_backend, defined);
   state.age = reader.get_i64();
   return state;
 }
@@ -138,7 +153,8 @@ void put_drain_state(ByteWriter& writer, const DrainState& drain) {
   put_attempt(writer, drain.attempt);
   writer.put_i64(drain.requested_at);
   put_provenance(writer, drain.requested_by);
-  writer.put_u32(drain.evidence.records);
+  // A policy may count more records than a decoder accepts.
+  writer.put_u32(std::min(drain.evidence.records, static_cast<std::uint32_t>(limits::kMaxDrainEvidenceRecords)));
   writer.put_bool(drain.evidence.backend.request_accepted);
   writer.put_bool(drain.evidence.backend.reported_drained);
   writer.put_u64(drain.evidence.backend.backend.value());
@@ -152,14 +168,15 @@ void put_drain_state(ByteWriter& writer, const DrainState& drain) {
   writer.put_bool(drain.evidence.revalidated);
 }
 
-DrainState get_drain_state(ByteReader& reader) {
+DrainState get_drain_state(ByteReader& reader, bool& defined) {
   DrainState drain{};
-  drain.phase = static_cast<DrainPhase>(reader.get_u8());
+  drain.phase = checked_enum(reader.get_u8(), DrainPhase::completed, defined);
   drain.attempt = get_attempt(reader);
   drain.requested_at = reader.get_i64();
   drain.requested_by = get_provenance(reader);
   drain.evidence.records = reader.get_u32();
   if (reader.failed() || drain.evidence.records > limits::kMaxDrainEvidenceRecords) {
+    defined = false;
     return drain;
   }
   drain.evidence.backend.request_accepted = reader.get_bool();
@@ -232,6 +249,12 @@ Result<EpochState> decode_epoch_state(std::span<const std::byte> data) {
 }
 
 Bytes encode_resource_state(const ResourceRecord& resource) {
+  // The bounds of the decoder: what is written must load again.
+  if (resource.authority.grants.size() > limits::kMaxGrantsPerResource ||
+      resource.classes.size() > limits::kMaxClassesPerResource || resource.pools.size() > limits::kMaxPoolsPerResource ||
+      resource.backends.size() > limits::kMaxResources) {
+    return Bytes{};
+  }
   ByteWriter writer;
   writer.put_u64(resource.id.value());
   writer.put_string(resource.name);
@@ -295,7 +318,7 @@ Result<ResourceRecord> decode_resource_state(std::span<const std::byte> data) {
   resource.owner = OwnerId::from_value(reader.get_u64());
   resource.generation = Generation::from_value(reader.get_u64());
   resource.epoch = Epoch::from_value(reader.get_u64());
-
+  resource.authority.resource = resource.id;
   resource.authority.owner = OwnerId::from_value(reader.get_u64());
   resource.authority.epoch = Epoch::from_value(reader.get_u64());
   const std::uint32_t grant_count = reader.get_u32();
@@ -361,11 +384,13 @@ Result<ResourceRecord> decode_resource_state(std::span<const std::byte> data) {
     resource.backends.push_back(backend);
   }
 
-  resource.applicability = static_cast<Applicability>(reader.get_u8());
+  bool defined = true;
+  resource.applicability = checked_enum(reader.get_u8(), kAllApplicability, defined);
   resource.declared_by = get_provenance(reader);
   resource.declared_at = reader.get_i64();
   resource.queue_count = static_cast<std::size_t>(reader.get_u64());
-  if (reader.failed() || reader.remaining() != 0) {
+  if (reader.failed() || reader.remaining() != 0 || !defined || !resource.id.valid() || !resource.generation.valid() ||
+      resource.name.empty()) {
     return Status{Code::malformed_input, "resource state record is malformed"};
   }
   return resource;
@@ -400,8 +425,11 @@ Bytes encode_queue_state(const QueueRecord& queue) {
   writer.put_u64(queue.staleness_events);
   put_attempt(writer, queue.last_attempt);
 
-  writer.put_u32(static_cast<std::uint32_t>(queue.memo.size()));
-  for (const auto& entry : queue.memo) {
+  // The newest memos, as many as a decoder accepts.
+  const std::size_t memo_count = std::min(queue.memo.size(), limits::kMaxAttemptMemoPerQueue);
+  writer.put_u32(static_cast<std::uint32_t>(memo_count));
+  for (std::size_t i = queue.memo.size() - memo_count; i < queue.memo.size(); ++i) {
+    const AttemptMemo& entry = queue.memo[i];
     put_attempt(writer, entry.attempt);
     writer.put_u64(entry.fingerprint);
     writer.put_u16(static_cast<std::uint16_t>(entry.kind));
@@ -427,12 +455,13 @@ Result<QueueRecord> decode_queue_state(std::span<const std::byte> data) {
   queue.def.declared_by = get_provenance(reader);
   queue.def.declared_at = reader.get_i64();
 
-  queue.lifecycle = static_cast<Lifecycle>(reader.get_u8());
-  queue.applicability = static_cast<Applicability>(reader.get_u8());
+  bool defined = true;
+  queue.lifecycle = checked_enum(reader.get_u8(), Lifecycle::failed, defined);
+  queue.applicability = checked_enum(reader.get_u8(), kAllApplicability, defined);
   queue.failure_reason = reader.get_string(limits::kMaxReasonChars);
-  queue.occupancy = get_occupancy_state(reader);
+  queue.occupancy = get_occupancy_state(reader, defined);
   queue.fence = get_fence_state(reader);
-  queue.drain = get_drain_state(reader);
+  queue.drain = get_drain_state(reader, defined);
   queue.applied = get_backend_applied(reader);
 
   queue.mutation_count = reader.get_u64();
@@ -451,13 +480,13 @@ Result<QueueRecord> decode_queue_state(std::span<const std::byte> data) {
     AttemptMemo entry{};
     entry.attempt = get_attempt(reader);
     entry.fingerprint = reader.get_u64();
-    entry.kind = static_cast<MutationKind>(reader.get_u16());
-    entry.outcome = static_cast<Code>(reader.get_u16());
+    entry.kind = checked_enum(reader.get_u16(), MutationKind::no_op, defined);
+    entry.outcome = checked_enum(reader.get_u16(), Code::internal, defined);
     entry.generation = Generation::from_value(reader.get_u64());
     entry.durable = reader.get_bool();
     queue.memo.push_back(entry);
   }
-  if (reader.failed() || reader.remaining() != 0) {
+  if (reader.failed() || reader.remaining() != 0 || !defined || !queue.def.valid()) {
     return Status{Code::malformed_input, "queue state record is malformed"};
   }
   return queue;
@@ -619,7 +648,8 @@ Result<MutationRequest> decode_mutation(std::span<const std::byte> data) {
   ByteReader reader(data);
   MutationRequest request{};
   request.attempt = get_attempt(reader);
-  request.kind = static_cast<MutationKind>(reader.get_u16());
+  bool defined = true;
+  request.kind = checked_enum(reader.get_u16(), MutationKind::no_op, defined);
   request.queue = QueueId::from_value(reader.get_u64());
   request.expected_generation = Generation::from_value(reader.get_u64());
   request.expected_epoch = Epoch::from_value(reader.get_u64());
@@ -628,6 +658,9 @@ Result<MutationRequest> decode_mutation(std::span<const std::byte> data) {
   const auto tag = static_cast<PayloadTag>(reader.get_u8());
   if (reader.failed()) {
     return Status{Code::malformed_input, "mutation record is truncated"};
+  }
+  if (!defined) {
+    return Status{Code::malformed_input, "mutation kind is unknown"};
   }
   switch (tag) {
     case PayloadTag::monostate:
@@ -681,7 +714,8 @@ Result<MutationRequest> decode_mutation(std::span<const std::byte> data) {
     case PayloadTag::fence: {
       FencePayload fence{};
       fence.fence = reader.get_bool();
-      fence.reason = reader.get_string(limits::kMaxReasonChars);
+      // As long as the encoder writes it: the attempt digest covers the whole text.
+      fence.reason = reader.get_string();
       request.payload = fence;
       break;
     }

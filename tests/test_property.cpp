@@ -233,6 +233,8 @@ std::size_t execute_script(Fixture& fixture, const std::vector<Op>& script, Mode
         }
         break;
       }
+      case OpKind::evidence:
+        break;  // drain evidence has cases of its own
       case OpKind::occupancy:
       case OpKind::stale_occupancy:
       case OpKind::wrong_generation: {

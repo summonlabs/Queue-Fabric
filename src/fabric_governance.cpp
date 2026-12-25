@@ -34,28 +34,14 @@ Result<Epoch> Fabric::advance_epoch(OwnerId principal, const Provenance& provena
       return next.status();
     }
     // The new epoch is durable before it becomes authoritative in memory.
-    if (impl_->journal != nullptr) {
-      EpochState state{};
-      state.boot = impl_->boot;
-      state.epoch = next.value();
-      state.coordinator_incarnation = impl_->coordinator_incarnation;
-      const Bytes encoded = encode_epoch_state(state);
-      if (encoded.empty()) {
-        return Status{Code::internal, "epoch state could not be encoded"};
-      }
-      const Status append = impl_->journal->append(JournalRecordType::epoch_state, encoded);
-      if (!append.ok()) {
-        return append;
-      }
-      const Status sync = impl_->journal->sync();
-      if (!sync.ok()) {
-        impl_->healthy = false;
-        return Status{Code::not_durable, "epoch advance did not reach stable storage"};
-      }
-      ++impl_->stats.journal_records;
-      ++impl_->stats.journal_syncs;
-    } else if (impl_->config.durable) {
-      return Status{Code::not_durable, "durable fabric requires a journal"};
+    EpochState state{};
+    state.boot = impl_->boot;
+    state.epoch = next.value();
+    state.coordinator_incarnation = impl_->coordinator_incarnation;
+    const Status saved = impl_->persist_locked({JournalRecordType::epoch_state}, encode_epoch_state(state),
+                                               "epoch advance did not reach stable storage");
+    if (!saved.ok()) {
+      return saved;
     }
     impl_->epoch = next.value();
     for (auto& entry : impl_->resources) {
@@ -71,7 +57,7 @@ Result<Epoch> Fabric::advance_epoch(OwnerId principal, const Provenance& provena
         ++queue.staleness_events;
         ++impl_->stats.staleness_events;
       }
-      if (queue.applied.known) {
+      if (queue.applied.known || (queue.drain.in_progress() && queue.drain.evidence.records != 0)) {
         queue.applicability = queue.applicability | Applicability::stale;
       }
     }
@@ -92,6 +78,9 @@ Status Fabric::invalidate_evidence(QueueId queue_id, OwnerId principal, Epoch ex
   std::vector<Event> events;
   {
     std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (impl_->shutting_down) {
+      return Status{Code::shutting_down, "fabric is shutting down"};
+    }
     QueueRecord* queue = impl_->find_queue(queue_id);
     if (queue == nullptr) {
       return Status{Code::not_found, "queue is not declared"};
@@ -107,6 +96,10 @@ Status Fabric::invalidate_evidence(QueueId queue_id, OwnerId principal, Epoch ex
     }
     if (queue->occupancy.present) {
       invalidate_occupancy(queue->occupancy, Freshness::stale_backend);
+    }
+    if (queue->drain.in_progress() && queue->drain.evidence.records != 0) {
+      // Drain evidence of the lost publisher has to be collected again.
+      queue->drain.evidence.revalidated = false;
     }
     queue->applicability = queue->applicability | Applicability::stale;
     ++queue->staleness_events;

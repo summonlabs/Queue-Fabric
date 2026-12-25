@@ -118,6 +118,12 @@ Result<Frame> FrameDecoder::next() {
     ++frames_rejected_;
     return failure_;
   }
+  if (get_u16_at(raw + 8) != 0 || get_u16_at(raw + 10) != 0) {
+    failed_ = true;
+    failure_ = Status{Code::malformed_input, "frame carries undefined flags"};
+    ++frames_rejected_;
+    return failure_;
+  }
   Frame frame{};
   frame.type = get_u16_at(raw + 6);
   frame.sequence = get_u32_at(raw + 12);
@@ -125,12 +131,7 @@ Result<Frame> FrameDecoder::next() {
                        buffer_.begin() + static_cast<std::ptrdiff_t>(offset_ + total));
   offset_ += total;
   ++frames_decoded_;
-  if (offset_ == buffer_.size()) {
-    buffer_.clear();
-    offset_ = 0;
-  } else {
-    compact();
-  }
+  compact();
   return frame;
 }
 

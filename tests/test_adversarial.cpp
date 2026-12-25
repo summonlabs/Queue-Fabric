@@ -95,6 +95,7 @@ QF_TEST(adversarial, random_frame_mutations_never_crash_the_decoder) {
   // of mutated frames would be a checksum failure. Frames reported as
   // incomplete are those whose length field survived while the tail was
   // truncated; frames reported as accepted are byte-identical to the original.
+  QF_CHECK(accepted + rejected + incomplete == 2000);
   QF_CHECK(accepted > 0);    // the harness must exercise real acceptances
   QF_CHECK(rejected > 400);  // and real integrity refusals
   QF_CHECK(rejected > 400);      // and real integrity refusals

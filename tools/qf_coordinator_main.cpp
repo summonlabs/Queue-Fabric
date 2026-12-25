@@ -3,9 +3,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Coordinator process. Used by the multiprocess proof surface and by operators.
+#include <charconv>
+#include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <filesystem>
+#include <limits>
+#include <set>
 #include <string>
 #include <system_error>
 
@@ -28,59 +31,74 @@ struct Options {
   std::string name{"coordinator"};
 };
 
+/// Reads a whole decimal number up to the maximum. Nothing may follow it.
+bool to_number(const std::string& text, std::uint64_t maximum, std::uint64_t& out) {
+  const char* const end = text.data() + text.size();
+  const auto result = std::from_chars(text.data(), end, out);
+  return result.ec == std::errc{} && result.ptr == end && out <= maximum;
+}
+
 bool parse(int argc, char** argv, Options& options) {
+  std::set<std::string> seen;
   for (int index = 1; index < argc; ++index) {
     const std::string argument = argv[index];
-    bool consumed = false;
-    const auto next = [&](std::string& target) {
-      if (index + 1 < argc) {
-        target = argv[++index];
-        consumed = true;
-      }
-    };
-    if (argument == "--dir") {
-      next(options.directory);
-    } else if (argument == "--ready-file") {
-      next(options.ready_file);
-    } else if (argument == "--stop-file") {
-      next(options.stop_file);
-    } else if (argument == "--host") {
-      next(options.host);
-    } else if (argument == "--port") {
-      std::string value;
-      next(value);
-      if (consumed) {
-        options.port = static_cast<std::uint16_t>(std::strtoul(value.c_str(), nullptr, 10));
-      }
-    } else if (argument == "--heartbeat-deadline-ms") {
-      std::string value;
-      next(value);
-      if (consumed) {
-        options.heartbeat_deadline_ms = std::strtoll(value.c_str(), nullptr, 10);
-      }
-    } else if (argument == "--max-cycles") {
-      std::string value;
-      next(value);
-      if (consumed) {
-        options.max_cycles = std::strtoull(value.c_str(), nullptr, 10);
-      }
-    } else if (argument == "--compact-every") {
-      std::string value;
-      next(value);
-      if (consumed) {
-        options.compact_every = std::strtoull(value.c_str(), nullptr, 10);
-      }
-    } else if (argument == "--name") {
-      next(options.name);
-    } else if (argument == "--no-bootstrap") {
+    if (!seen.insert(argument).second) {
+      std::fprintf(stderr, "repeated argument: %s\n", argument.c_str());
+      return false;
+    }
+    if (argument == "--no-bootstrap") {
       options.bootstrap = false;
-    } else if (argument == "--no-durability") {
+      continue;
+    }
+    if (argument == "--no-durability") {
       options.durable = false;
+      continue;
+    }
+    std::string* text = nullptr;
+    std::uint64_t maximum = 0;
+    if (argument == "--dir") {
+      text = &options.directory;
+    } else if (argument == "--ready-file") {
+      text = &options.ready_file;
+    } else if (argument == "--stop-file") {
+      text = &options.stop_file;
+    } else if (argument == "--host") {
+      text = &options.host;
+    } else if (argument == "--name") {
+      text = &options.name;
+    } else if (argument == "--port") {
+      maximum = std::numeric_limits<std::uint16_t>::max();
+    } else if (argument == "--heartbeat-deadline-ms") {
+      maximum = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max() / 1000000);
+    } else if (argument == "--max-cycles" || argument == "--compact-every") {
+      maximum = std::numeric_limits<std::uint64_t>::max();
     } else {
       std::fprintf(stderr, "unknown argument: %s\n", argument.c_str());
       return false;
     }
-    (void)consumed;
+    if (index + 1 >= argc || std::string(argv[index + 1]).rfind("--", 0) == 0) {
+      std::fprintf(stderr, "missing value for %s\n", argument.c_str());
+      return false;
+    }
+    const std::string value = argv[++index];
+    if (text != nullptr) {
+      *text = value;
+      continue;
+    }
+    std::uint64_t number = 0;
+    if (!to_number(value, maximum, number)) {
+      std::fprintf(stderr, "invalid number for %s: %s\n", argument.c_str(), value.c_str());
+      return false;
+    }
+    if (argument == "--port") {
+      options.port = static_cast<std::uint16_t>(number);
+    } else if (argument == "--heartbeat-deadline-ms") {
+      options.heartbeat_deadline_ms = static_cast<std::int64_t>(number);
+    } else if (argument == "--max-cycles") {
+      options.max_cycles = number;
+    } else {
+      options.compact_every = number;
+    }
   }
   return true;
 }
@@ -219,11 +237,13 @@ int main(int argc, char** argv) {
   std::fputs(ready.c_str(), stdout);
   std::fflush(stdout);
 
+  int exit_code = 0;
   std::uint64_t cycles = 0;
   while (!server.stopped()) {
     const qf::Status cycle = server.run_once(20);
     if (!cycle.ok() && cycle.code() != qf::Code::shutting_down) {
       std::fprintf(stderr, "cycle failed: %s\n", cycle.to_string().c_str());
+      exit_code = 8;
       break;
     }
     ++cycles;
@@ -271,10 +291,11 @@ int main(int argc, char** argv) {
   const qf::Status written = qf::write_text_file(options.directory + "/final.txt", summary);
   if (!written.ok()) {
     std::fprintf(stderr, "summary file failed: %s\n", written.to_string().c_str());
+    exit_code = 9;
   }
   std::fputs(summary.c_str(), stdout);
 
   server.stop();
   fabric.shutdown();
-  return 0;
+  return exit_code;
 }

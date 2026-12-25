@@ -48,9 +48,10 @@ AuthorityDecision authorize(const AuthorityVector& authority,
     return decision;
   }
 
-  // Stage 2: the principal must hold the required capability.
+  // Stage 2: the principal must hold the required capability. A request that
+  // needs no particular capability still needs a grant for this resource.
   const std::uint32_t mask = authority.capabilities_of(principal);
-  if (!has_capability(mask, required)) {
+  if (mask == 0 || !has_capability(mask, required)) {
     decision.allowed = false;
     decision.code = Code::authority_denied;
     decision.rule = "capability-not-granted";

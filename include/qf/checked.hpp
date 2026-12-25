@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <limits>
 #include <type_traits>
+#include <utility>
 
 namespace qf {
 
@@ -92,7 +93,7 @@ template <class T>
 
 [[nodiscard]] constexpr std::int64_t saturating_sub_i64(std::int64_t a, std::int64_t b) noexcept {
   if (b == std::numeric_limits<std::int64_t>::min()) {
-    return a >= 0 ? std::numeric_limits<std::int64_t>::max() : 0;
+    return a >= 0 ? std::numeric_limits<std::int64_t>::max() : (a + 1) + std::numeric_limits<std::int64_t>::max();
   }
   return saturating_add_i64(a, -b);
 }
@@ -100,23 +101,8 @@ template <class T>
 template <class To, class From>
 [[nodiscard]] constexpr bool narrow_cast(From value, To& out) noexcept {
   static_assert(std::is_integral_v<From> && std::is_integral_v<To>, "integral types required");
-  if constexpr (std::is_signed_v<From> == std::is_signed_v<To>) {
-    if (value < static_cast<From>(std::numeric_limits<To>::min()) ||
-        value > static_cast<From>(std::numeric_limits<To>::max())) {
-      return false;
-    }
-  } else if constexpr (std::is_signed_v<From>) {
-    if (value < 0) {
-      return false;
-    }
-    using ufrom = std::make_unsigned_t<From>;
-    if (static_cast<ufrom>(value) > static_cast<ufrom>(std::numeric_limits<To>::max())) {
-      return false;
-    }
-  } else {
-    if (value > static_cast<From>(std::numeric_limits<To>::max())) {
-      return false;
-    }
+  if (!std::in_range<To>(value)) {
+    return false;
   }
   out = static_cast<To>(value);
   return true;

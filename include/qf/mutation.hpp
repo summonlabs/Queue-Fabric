@@ -167,6 +167,9 @@ struct AttemptMemo {
   Code outcome{Code::ok};
   Generation generation{};
   bool durable{false};
+  /// Life of the publisher that made the attempt. Not persisted: unknown for an
+  /// entry that was restored from a snapshot.
+  Incarnation incarnation{};
 };
 
 }  // namespace qf

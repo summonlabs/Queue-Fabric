@@ -94,7 +94,7 @@ int Registry::run(const std::vector<std::string>& filters) {
     if (!filters.empty()) {
       bool matches = false;
       for (const auto& filter : filters) {
-        if (test.suite.find(filter) != std::string::npos || test.name.find(filter) != std::string::npos) {
+        if (filter == test.suite + "." + test.name || test.suite.find(filter) != std::string::npos || test.name.find(filter) != std::string::npos) {
           matches = true;
           break;
         }
@@ -134,6 +134,10 @@ int Registry::run(const std::vector<std::string>& filters) {
               static_cast<unsigned long long>(g_checks_run), static_cast<unsigned long long>(g_checks_failed));
   for (const auto& note : notes_) {
     std::printf("note: %s\n", note.c_str());
+  }
+  if (executed == 0 && !filters.empty()) {
+    std::printf("no case matches the filter\n");
+    return 1;
   }
   return static_cast<int>(failed);
 }

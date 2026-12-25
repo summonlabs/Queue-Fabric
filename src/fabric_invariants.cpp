@@ -51,14 +51,16 @@ std::size_t Fabric::validate_invariants(std::vector<std::string>& violations) co
     const SchedulingClassDef* cls = resource->find_class(queue.def.cls.id);
     if (cls == nullptr) {
       violations.push_back("INV-BINDING: queue references an unknown scheduling class: " + tag);
-    } else if (cls->generation != queue.def.cls.generation) {
-      violations.push_back("INV-BINDING: class binding generation is not current: " + tag);
+    } else if (queue.def.cls.generation > cls->generation) {
+      // An older binding is legal: the class was declared again and the queue
+      // waits for its rebinding.
+      violations.push_back("INV-BINDING: class binding names a future class generation: " + tag);
     }
     const BufferPoolDef* pool = resource->find_pool(queue.def.pool.id);
     if (pool == nullptr) {
       violations.push_back("INV-BINDING: queue references an unknown buffer pool: " + tag);
-    } else if (pool->generation != queue.def.pool.generation) {
-      violations.push_back("INV-BINDING: pool reference generation is not current: " + tag);
+    } else if (queue.def.pool.generation > pool->generation) {
+      violations.push_back("INV-BINDING: pool reference names a future pool generation: " + tag);
     }
     if (!queue.def.thresholds.consistent()) {
       violations.push_back("INV-THRESHOLD: threshold ladder is inconsistent: " + tag);
@@ -93,17 +95,20 @@ std::size_t Fabric::validate_invariants(std::vector<std::string>& violations) co
     if (queue.lifecycle == Lifecycle::quiesced && (queue.occupancy.bytes != 0 || queue.occupancy.packets != 0)) {
       violations.push_back("INV-DRAIN: quiesced queue holds non-zero occupancy: " + tag);
     }
-    if (queue.lifecycle == Lifecycle::quiesced && queue.drain.phase != DrainPhase::completed) {
+    // After a restart a quiesced queue keeps its lifecycle while the evidence of
+    // the completed drain waits for revalidation.
+    if (queue.lifecycle == Lifecycle::quiesced && queue.drain.phase != DrainPhase::completed &&
+        queue.drain.evidence.revalidated) {
       violations.push_back("INV-DRAIN: quiesced queue has no completed drain phase: " + tag);
     }
     if (queue.lifecycle == Lifecycle::retired && queue.occupancy.present) {
       violations.push_back("INV-RETIRE: retired queue still carries occupancy state: " + tag);
     }
-    if (queue.drain.phase == DrainPhase::completed && queue.lifecycle != Lifecycle::quiesced) {
+    // A quiesced queue may be activated again or fail; the completed drain stays
+    // on record until the next request.
+    if (queue.drain.phase == DrainPhase::completed && queue.lifecycle != Lifecycle::quiesced &&
+        queue.lifecycle != Lifecycle::active && queue.lifecycle != Lifecycle::failed) {
       violations.push_back("INV-DRAIN: completed drain without quiescence: " + tag);
-    }
-    if (queue.lifecycle == Lifecycle::active && queue.drain.phase == DrainPhase::completed) {
-      violations.push_back("INV-DRAIN: active queue reports a completed drain: " + tag);
     }
     if (queue.fence.fenced != has_flag(queue.applicability, Applicability::fenced)) {
       violations.push_back("INV-FENCE: fence state and applicability flag disagree: " + tag);
@@ -150,8 +155,10 @@ std::size_t Fabric::validate_invariants(std::vector<std::string>& violations) co
       violations.push_back("INV-PLAN: a backend reservation names an unknown queue");
       continue;
     }
-    if (queue->def.generation != plan.second.expected_generation) {
-      violations.push_back("INV-PLAN: a backend reservation is bound to a superseded generation");
+    // A reservation of an older generation is legal until it is aborted: its
+    // commit is refused.
+    if (plan.second.expected_generation > queue->def.generation) {
+      violations.push_back("INV-PLAN: a backend reservation is bound to a future generation");
     }
   }
 

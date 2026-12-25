@@ -8,11 +8,14 @@
 // fabric has committed it (or rejected it) through its full governance path.
 // Populations are synthetic; these numbers say nothing about physical networks.
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <system_error>
 #include <cstdlib>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -39,6 +42,18 @@ void report(const Label& label, const char* scenario, std::uint64_t operations, 
               label.classification.c_str(), static_cast<unsigned long long>(operations), seconds, rate,
               static_cast<unsigned long long>(extra));
   std::fflush(stdout);
+}
+
+/// Operations that were attempted but did not complete, over all scenarios.
+std::uint64_t incomplete_operations = 0;
+
+/// Only completed work is reported; whatever is missing fails the whole run.
+void expect_complete(const char* scenario, std::uint64_t completed, std::uint64_t attempted) {
+  if (completed != attempted) {
+    std::fprintf(stderr, "%s: only %llu of %llu operations completed\n", scenario,
+                 static_cast<unsigned long long>(completed), static_cast<unsigned long long>(attempted));
+    incomplete_operations += attempted - completed;
+  }
 }
 
 struct Population {
@@ -176,6 +191,7 @@ void scenario_occupancy_fan_in(const std::vector<std::uint64_t>& counts) {
     const double seconds = seconds_since(start);
     report({"synthetic occupancy mutation", "SYNTHETIC (in-process, synthetic queues)"},
            "occupancy fan-in", applied, seconds, count);
+    expect_complete("occupancy fan-in", applied, rounds * count);
   }
 }
 
@@ -203,6 +219,7 @@ void scenario_evaluation(const std::vector<std::uint64_t>& class_counts) {
     const double seconds = seconds_since(start);
     report({"synthetic state evaluation", "SYNTHETIC (in-process, synthetic classes)"}, "state evaluation", completed,
            seconds, classes);
+    expect_complete("state evaluation", completed, evaluations);
   }
 }
 
@@ -223,8 +240,12 @@ void scenario_lifecycle_churn(std::uint64_t rounds) {
   }
 
   const auto start = Clock::now();
+  constexpr std::uint64_t kStepsPerLifecycle = 9;
   std::uint64_t transitions = 0;
+  std::uint64_t lifecycles = 0;
+  std::uint64_t retired = 0;
   for (std::uint64_t round = 0; round < rounds; ++round) {
+    const std::uint64_t transitions_before = transitions;
     qf::MutationContext ctx{};
     ctx.principal = population.owner;
     ctx.provenance = population.next();
@@ -302,14 +323,19 @@ void scenario_lifecycle_churn(std::uint64_t rounds) {
     ctx.provenance = population.next();
     if (population.fabric->retire_queue(ctx, queue, generation).ok()) {
       ++transitions;
+      ++retired;
+    }
+    if (transitions - transitions_before == kStepsPerLifecycle) {
+      ++lifecycles;
     }
   }
   const double seconds = seconds_since(start);
-  report({"synthetic lifecycle churn", "SYNTHETIC (in-process, synthetic queues)"}, "lifecycle churn", rounds, seconds,
-         transitions);
+  report({"synthetic lifecycle churn", "SYNTHETIC (in-process, synthetic queues)"}, "lifecycle churn", lifecycles,
+         seconds, transitions);
   std::printf("    lifecycle note: %llu committed transitions across %llu complete lifecycles, %llu queues retired\n",
-              static_cast<unsigned long long>(transitions), static_cast<unsigned long long>(rounds),
-              static_cast<unsigned long long>(population.fabric->stats().queues));
+              static_cast<unsigned long long>(transitions), static_cast<unsigned long long>(lifecycles),
+              static_cast<unsigned long long>(retired));
+  expect_complete("lifecycle churn", lifecycles, rounds);
 }
 
 /// Scenario 4: durable commit throughput with a real journal and fsync.
@@ -379,11 +405,12 @@ void scenario_durable(const std::string& directory, std::uint64_t operations) {
     }
   }
   const double seconds = seconds_since(start);
-  report({"synthetic durable commit", "SYNTHETIC (real fsync journal on local storage)"}, "durable commit", operations,
+  report({"synthetic durable commit", "SYNTHETIC (real fsync journal on local storage)"}, "durable commit", committed,
          seconds, committed);
   std::printf("    durable note: %llu fsync-backed transactions, journal=%s\n",
               static_cast<unsigned long long>(fabric.stats().journal_records),
               std::filesystem::path(journal_path).filename().string().c_str());
+  expect_complete("durable commit", committed, operations);
   fabric.shutdown();
   journal.close();
   std::error_code cleanup_error;
@@ -440,6 +467,7 @@ void scenario_concurrent(std::uint64_t threads_count, std::uint64_t operations_p
   const double seconds = seconds_since(start);
   report({"synthetic concurrent mutation", "SYNTHETIC (real threads, synthetic queues)"}, "concurrent mutation",
          completed.load(), seconds, threads_count);
+  expect_complete("concurrent mutation", completed.load(), threads_count * operations_per_thread);
 }
 
 }  // namespace
@@ -450,6 +478,9 @@ int main(int argc, char** argv) {
     const std::string argument = argv[index];
     if (argument == "--dir" && index + 1 < argc) {
       directory = argv[++index];
+    } else {
+      std::fprintf(stderr, "unknown or incomplete option: %s\nusage: qf_bench [--dir DIRECTORY]\n", argument.c_str());
+      return 2;
     }
   }
   std::printf("Queue Fabric benchmark harness\n");
@@ -461,6 +492,11 @@ int main(int argc, char** argv) {
   scenario_lifecycle_churn(2000);
   scenario_durable(directory, 400);
   scenario_concurrent(8, 20000);
+  if (incomplete_operations != 0) {
+    std::fprintf(stderr, "\nbenchmark incomplete: %llu operations did not complete\n",
+                 static_cast<unsigned long long>(incomplete_operations));
+    return 1;
+  }
   std::printf("\nbenchmark complete\n");
   return 0;
 }

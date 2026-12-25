@@ -4,14 +4,34 @@
 #include "support/fixture.hpp"
 
 #include <filesystem>
+#include <random>
+#include <string>
 #include <system_error>
 #include <utility>
 
 namespace qftest {
 
+namespace {
+
+/// One directory for each test process: test programs run side by side.
+struct ScratchRoot {
+  std::filesystem::path path;
+  ScratchRoot() {
+    std::error_code error;
+    path = std::filesystem::temp_directory_path(error) / ("qf-tests-" + std::to_string(std::random_device{}()));
+  }
+  ~ScratchRoot() {
+    std::error_code error;
+    std::filesystem::remove_all(path, error);
+  }
+};
+
+}  // namespace
+
 std::string scratch_directory(const std::string& name) {
+  static const ScratchRoot root;
   std::error_code error;
-  const auto base = std::filesystem::temp_directory_path(error) / "qf-tests";
+  const auto& base = root.path;
   std::filesystem::create_directories(base, error);
   const auto directory = base / name;
   std::filesystem::remove_all(directory, error);

@@ -63,6 +63,9 @@ class TcpTransport final : public ITransport {
 
   [[nodiscard]] bool open() const noexcept override;
   Status send(std::span<const std::byte> data) override;
+  /// Sends what the connection takes without waiting for the peer and returns
+  /// the number of bytes sent, zero when the peer is not reading right now.
+  Result<std::size_t> send_some(std::span<const std::byte> data);
   Result<std::size_t> receive(std::span<std::byte> buffer) override;
   [[nodiscard]] bool readable(std::uint32_t timeout_ms) const override;
   void close() noexcept override;

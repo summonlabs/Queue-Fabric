@@ -212,12 +212,23 @@ std::uint64_t MutationRequest::fingerprint() const noexcept {
     hash_mix(seed, occupancy->sample.sequence.value());
     hash_mix(seed, occupancy->sample.provenance.fingerprint());
     hash_mix(seed, static_cast<std::uint64_t>(occupancy->sample.observed_at));
+    // Normally the sample names the target of the request, which is mixed above.
+    if (occupancy->sample.queue != queue || occupancy->sample.queue_generation != expected_generation) {
+      hash_mix(seed, occupancy->sample.queue.value());
+      hash_mix(seed, occupancy->sample.queue_generation.value());
+    }
   } else if (const auto* evidence = std::get_if<DrainEvidencePayload>(&payload)) {
     hash_mix(seed, static_cast<std::uint64_t>(evidence->evidence.records));
     hash_mix(seed, evidence->evidence.backend.reported_drained);
     hash_mix(seed, evidence->evidence.backend.request_accepted);
     hash_mix(seed, evidence->evidence.occupancy_zero_observed);
     hash_mix(seed, evidence->evidence.zero_sequence.value());
+    hash_mix(seed, static_cast<std::uint64_t>(evidence->evidence.zero_observed_at));
+    hash_mix(seed, evidence->evidence.backend.backend.value());
+    hash_mix(seed, evidence->evidence.backend.backend_incarnation.value());
+    hash_mix(seed, evidence->evidence.backend.epoch.value());
+    hash_mix(seed, evidence->evidence.backend.sequence.value());
+    hash_mix(seed, static_cast<std::uint64_t>(evidence->evidence.backend.observed_at));
   } else if (const auto* fence = std::get_if<FencePayload>(&payload)) {
     hash_mix(seed, fence->fence);
     hash_mix(seed, std::string_view{fence->reason});
@@ -225,6 +236,14 @@ std::uint64_t MutationRequest::fingerprint() const noexcept {
     hash_mix(seed, ack->applied.sequence.value());
     hash_mix(seed, ack->applied.backend.value());
     hash_mix(seed, ack->applied.backend_incarnation.value());
+    hash_mix(seed, ack->applied.known);
+    hash_mix(seed, ack->applied.epoch.value());
+    hash_mix(seed, static_cast<std::uint64_t>(ack->applied.applied_at));
+    hash_mix(seed, ack->applied.applied_class.id.value());
+    hash_mix(seed, ack->applied.applied_class.generation.value());
+    hash_mix(seed, ack->applied.queue_generation.value());
+    hash_mix(seed, ack->applied.applied_high_watermark_bytes);
+    hash_mix(seed, ack->applied.applied_max_occupancy_bytes);
   } else if (const auto* backend = std::get_if<BackendRegistrationPayload>(&payload)) {
     hash_mix(seed, backend->backend.value());
     hash_mix(seed, backend->resource.value());

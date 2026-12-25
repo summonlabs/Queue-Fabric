@@ -5,10 +5,14 @@
 // Worker process. Publishes occupancy for queues of one resource over a real
 // framed TCP transport and reports its outcomes to a result file.
 #include <algorithm>
+#include <charconv>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
-#include <cstdlib>
+#include <limits>
+#include <set>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -43,82 +47,105 @@ struct Options {
   std::vector<std::uint64_t> existing_queues{};
 };
 
+/// Reads a whole number, decimal or hexadecimal with the prefix 0x. Nothing may
+/// follow it.
+bool to_number(const std::string& text, std::uint64_t& out) {
+  const bool hexadecimal = text.rfind("0x", 0) == 0 || text.rfind("0X", 0) == 0;
+  const char* const begin = text.data() + (hexadecimal ? 2 : 0);
+  const char* const end = text.data() + text.size();
+  const auto result = std::from_chars(begin, end, out, hexadecimal ? 16 : 10);
+  return result.ec == std::errc{} && result.ptr == end;
+}
+
 bool parse(int argc, char** argv, Options& options) {
+  std::set<std::string> seen;
   for (int index = 1; index < argc; ++index) {
     const std::string argument = argv[index];
-    bool consumed = false;
-    const auto next = [&](std::string& target) {
-      if (index + 1 < argc) {
-        target = argv[++index];
-        consumed = true;
-      }
-    };
+    if (argument != "--queue" && !seen.insert(argument).second) {
+      std::fprintf(stderr, "repeated argument: %s\n", argument.c_str());
+      return false;
+    }
+    std::string* text = nullptr;
+    std::uint64_t* target = nullptr;
+    std::uint64_t port = 0;
+    std::uint64_t queue = 0;
+    std::uint64_t maximum = std::numeric_limits<std::uint64_t>::max();
     if (argument == "--host") {
-      next(options.host);
+      text = &options.host;
     } else if (argument == "--name") {
-      next(options.name);
+      text = &options.name;
     } else if (argument == "--mode") {
-      next(options.mode);
+      text = &options.mode;
     } else if (argument == "--result-file") {
-      next(options.result_file);
-    } else if (argument.rfind("--", 0) == 0) {
-      std::string value;
-      next(value);
-      if (!consumed) {
-        std::fprintf(stderr, "missing value for %s\n", argument.c_str());
-        return false;
-      }
-      const auto number = [&](std::uint64_t& target) {
-        target = std::strtoull(value.c_str(), nullptr, 0);
-      };
-      if (argument == "--port") {
-        options.port = static_cast<std::uint16_t>(std::strtoul(value.c_str(), nullptr, 10));
-      } else if (argument == "--node") {
-        number(options.node);
-      } else if (argument == "--incarnation") {
-        number(options.incarnation);
-      } else if (argument == "--epoch") {
-        number(options.epoch);
-      } else if (argument == "--resource") {
-        number(options.resource);
-      } else if (argument == "--class") {
-        number(options.class_id);
-      } else if (argument == "--class-generation") {
-        number(options.class_generation);
-      } else if (argument == "--pool") {
-        number(options.pool);
-      } else if (argument == "--pool-generation") {
-        number(options.pool_generation);
-      } else if (argument == "--owner") {
-        number(options.owner);
-      } else if (argument == "--queues") {
-        number(options.queues);
-      } else if (argument == "--queue") {
-        std::uint64_t queue = 0;
-        number(queue);
-        options.existing_queues.push_back(queue);
-      } else if (argument == "--publishes") {
-        number(options.publishes);
-      } else if (argument == "--batch") {
-        number(options.batch);
-      } else if (argument == "--occupancy-bytes") {
-        number(options.occupancy_bytes);
-      } else if (argument == "--occupancy-packets") {
-        number(options.occupancy_packets);
-      } else if (argument == "--interval-us") {
-        number(options.interval_us);
-      } else if (argument == "--stay-alive-ms") {
-        number(options.stay_alive_ms);
-      } else if (argument == "--heartbeat-every") {
-        number(options.heartbeat_every);
-      } else {
-        std::fprintf(stderr, "unknown argument: %s\n", argument.c_str());
-        return false;
-      }
+      text = &options.result_file;
+    } else if (argument == "--port") {
+      target = &port;
+      maximum = std::numeric_limits<std::uint16_t>::max();
+    } else if (argument == "--node") {
+      target = &options.node;
+      maximum = (maximum - 1) / 16;  // the publisher identity is derived from it
+    } else if (argument == "--incarnation") {
+      target = &options.incarnation;
+    } else if (argument == "--epoch") {
+      target = &options.epoch;
+    } else if (argument == "--resource") {
+      target = &options.resource;
+    } else if (argument == "--class") {
+      target = &options.class_id;
+    } else if (argument == "--class-generation") {
+      target = &options.class_generation;
+    } else if (argument == "--pool") {
+      target = &options.pool;
+    } else if (argument == "--pool-generation") {
+      target = &options.pool_generation;
+    } else if (argument == "--owner") {
+      target = &options.owner;
+    } else if (argument == "--queues") {
+      target = &options.queues;
+    } else if (argument == "--queue") {
+      target = &queue;
+    } else if (argument == "--publishes") {
+      target = &options.publishes;
+    } else if (argument == "--batch") {
+      target = &options.batch;
+    } else if (argument == "--occupancy-bytes") {
+      target = &options.occupancy_bytes;
+    } else if (argument == "--occupancy-packets") {
+      target = &options.occupancy_packets;
+    } else if (argument == "--interval-us") {
+      target = &options.interval_us;
+      maximum = static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max());
+    } else if (argument == "--stay-alive-ms") {
+      target = &options.stay_alive_ms;
+      maximum = static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max());
+    } else if (argument == "--heartbeat-every") {
+      target = &options.heartbeat_every;
     } else {
       std::fprintf(stderr, "unknown argument: %s\n", argument.c_str());
       return false;
     }
+    if (index + 1 >= argc || std::string(argv[index + 1]).rfind("--", 0) == 0) {
+      std::fprintf(stderr, "missing value for %s\n", argument.c_str());
+      return false;
+    }
+    const std::string value = argv[++index];
+    if (text != nullptr) {
+      *text = value;
+      continue;
+    }
+    if (!to_number(value, *target) || *target > maximum) {
+      std::fprintf(stderr, "invalid number for %s: %s\n", argument.c_str(), value.c_str());
+      return false;
+    }
+    if (argument == "--port") {
+      options.port = static_cast<std::uint16_t>(port);
+    } else if (argument == "--queue") {
+      options.existing_queues.push_back(queue);
+    }
+  }
+  if (options.mode != "publish" && options.mode != "stall") {
+    std::fprintf(stderr, "unknown mode: %s\n", options.mode.c_str());
+    return false;
   }
   return true;
 }
@@ -160,6 +187,7 @@ int main(int argc, char** argv) {
       const qf::Status written = qf::write_text_file(options.result_file, result);
       if (!written.ok()) {
         std::fprintf(stderr, "result file failed: %s\n", written.to_string().c_str());
+        code = code == 0 ? 8 : code;
       }
     }
     std::fputs(result.c_str(), stdout);
@@ -183,7 +211,7 @@ int main(int argc, char** argv) {
   result += "handshake_message=" + ack.value().message + "\n";
   result += "coordinator_epoch=" + hex(ack.value().coordinator_epoch.value()) + "\n";
   if (!ack.value().accepted) {
-    return finish(0);
+    return finish(5);
   }
 
   if (options.mode == "stall") {
@@ -303,16 +331,23 @@ int main(int argc, char** argv) {
   result += "frames_sent=" + std::to_string(client.frames_sent()) + "\n";
   result += "frames_rejected=" + std::to_string(client.frames_rejected()) + "\n";
 
+  bool connected_until_end = true;
   if (options.stay_alive_ms != 0) {
     std::uint64_t elapsed = 0;
     while (elapsed < options.stay_alive_ms) {
       const std::uint64_t slice = std::min<std::uint64_t>(10, options.stay_alive_ms - elapsed);
       std::this_thread::sleep_for(std::chrono::milliseconds(slice));
       elapsed += slice;
-      if (options.heartbeat_every != 0) {
-        client.send_heartbeat();
+      if (options.heartbeat_every != 0 && !client.send_heartbeat().ok()) {
+        connected_until_end = false;
+        result += "connection=lost\n";
+        break;
       }
     }
   }
-  return finish(0);
+  if (!connected_until_end) {
+    return finish(7);
+  }
+  // Refused or undelivered work is not a success.
+  return finish(declare_rejected != 0 || publish_failures != 0 ? 6 : 0);
 }

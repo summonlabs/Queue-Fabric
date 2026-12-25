@@ -3,6 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "qf/protocol.hpp"
 
+#include <string_view>
+#include <utility>
+
 #include "qf/serialize.hpp"
 
 namespace qf {
@@ -72,6 +75,27 @@ OccupancySample get_occupancy(ByteReader& reader) {
   return sample;
 }
 
+/// Message texts may be longer than the names ByteWriter::put_string is made for.
+void put_text(ByteWriter& writer, std::string_view text) {
+  const std::string_view bounded = text.substr(0, limits::kMaxMessageChars);
+  writer.put_u16(static_cast<std::uint16_t>(bounded.size()));
+  writer.put_raw(bounded.data(), bounded.size());
+}
+
+/// Reads an outcome code. False for a value that names no code.
+bool get_code(ByteReader& reader, Code& code) {
+  const std::uint16_t raw = reader.get_u16();
+  code = static_cast<Code>(raw);
+  return raw <= static_cast<std::uint16_t>(Code::internal);
+}
+
+/// Reads a flag. False for a value that is neither zero nor one.
+bool get_flag(ByteReader& reader, bool& flag) {
+  const std::uint8_t raw = reader.get_u8();
+  flag = raw != 0;
+  return raw <= 1;
+}
+
 }  // namespace
 
 Bytes encode_message(const Message& message, std::size_t max_bytes) {
@@ -91,7 +115,7 @@ Bytes encode_message(const Message& message, std::size_t max_bytes) {
     case MessageType::hello_ack:
       writer.put_bool(message.hello_ack.accepted);
       writer.put_u16(static_cast<std::uint16_t>(message.hello_ack.code));
-      writer.put_string(message.hello_ack.message);
+      put_text(writer, message.hello_ack.message);
       writer.put_u64(message.hello_ack.coordinator_epoch.value());
       writer.put_u64(message.hello_ack.coordinator_incarnation.value());
       break;
@@ -122,7 +146,7 @@ Bytes encode_message(const Message& message, std::size_t max_bytes) {
       put_attempt(writer, message.mutation_response.attempt);
       writer.put_u64(message.mutation_response.queue.value());
       writer.put_u16(static_cast<std::uint16_t>(message.mutation_response.code));
-      writer.put_string(message.mutation_response.message);
+      put_text(writer, message.mutation_response.message);
       writer.put_u64(message.mutation_response.generation.value());
       writer.put_bool(message.mutation_response.replayed);
       break;
@@ -161,11 +185,11 @@ Bytes encode_message(const Message& message, std::size_t max_bytes) {
       writer.put_u64(message.stats.durable_records);
       break;
     case MessageType::shutdown:
-      writer.put_string(message.text);
+      put_text(writer, message.text);
       break;
     case MessageType::error_message:
       writer.put_u16(static_cast<std::uint16_t>(message.error.code));
-      writer.put_string(message.error.message);
+      put_text(writer, message.error.message);
       break;
     case MessageType::none:
     default:
@@ -185,6 +209,7 @@ Result<Message> decode_message(std::span<const std::byte> data) {
   if (reader.failed()) {
     return Status{Code::malformed_input, "message header is truncated"};
   }
+  bool defined = true;
   switch (message.type) {
     case MessageType::hello:
       message.hello.role = static_cast<Role>(reader.get_u8());
@@ -199,8 +224,8 @@ Result<Message> decode_message(std::span<const std::byte> data) {
       }
       break;
     case MessageType::hello_ack:
-      message.hello_ack.accepted = reader.get_bool();
-      message.hello_ack.code = static_cast<Code>(reader.get_u16());
+      defined = get_flag(reader, message.hello_ack.accepted) && defined;
+      defined = get_code(reader, message.hello_ack.code) && defined;
       message.hello_ack.message = reader.get_string(limits::kMaxMessageChars);
       message.hello_ack.coordinator_epoch = Epoch::from_value(reader.get_u64());
       message.hello_ack.coordinator_incarnation = Incarnation::from_value(reader.get_u64());
@@ -235,10 +260,10 @@ Result<Message> decode_message(std::span<const std::byte> data) {
     case MessageType::mutation_response:
       message.mutation_response.attempt = get_attempt(reader);
       message.mutation_response.queue = QueueId::from_value(reader.get_u64());
-      message.mutation_response.code = static_cast<Code>(reader.get_u16());
+      defined = get_code(reader, message.mutation_response.code) && defined;
       message.mutation_response.message = reader.get_string(limits::kMaxMessageChars);
       message.mutation_response.generation = Generation::from_value(reader.get_u64());
-      message.mutation_response.replayed = reader.get_bool();
+      defined = get_flag(reader, message.mutation_response.replayed) && defined;
       break;
     case MessageType::epoch_advance:
       message.epoch = Epoch::from_value(reader.get_u64());
@@ -278,14 +303,14 @@ Result<Message> decode_message(std::span<const std::byte> data) {
       message.text = reader.get_string(limits::kMaxMessageChars);
       break;
     case MessageType::error_message:
-      message.error.code = static_cast<Code>(reader.get_u16());
+      defined = get_code(reader, message.error.code) && defined;
       message.error.message = reader.get_string(limits::kMaxMessageChars);
       break;
     case MessageType::none:
     default:
       return Status{Code::unsupported, "message type is unknown"};
   }
-  if (reader.failed() || reader.remaining() != 0) {
+  if (!defined || reader.failed() || reader.remaining() != 0) {
     return Status{Code::malformed_input, "message payload is malformed"};
   }
   return message;

@@ -30,19 +30,44 @@ const BackendIncarnation* Fabric::Impl::find_live_backend(ResourceId resource, B
   return nullptr;
 }
 
+bool Fabric::Impl::holds_capability(const QueueRecord& queue, const MutationRequest& request) const noexcept {
+  const ResourceRecord* resource = find_resource(queue.def.resource);
+  if (resource == nullptr) {
+    return false;
+  }
+  const std::uint32_t held = resource->authority.capabilities_of(request.principal);
+  return held != 0 && has_capability(held, required_capability(request.kind));
+}
+
 void Fabric::Impl::record_rejection(QueueRecord* queue, const MutationRequest& request, const Status& status, const char* rule) {
   ++stats.mutations_rejected;
+  if (request.kind == MutationKind::ingest_occupancy) {
+    ++stats.occupancy_rejected;
+  }
   if (queue != nullptr) {
     ++queue->rejected_count;
     queue->last_attempt = request.attempt;
     queue->last_status = status;
     queue->last_rule = rule;
-    queue->remember(AttemptMemo{request.attempt, request.fingerprint(), request.kind, status.code(), queue->def.generation, false},
-                    config.limits.max_attempt_memo);
+    // The bounded memo belongs to callers with authority: a stranger must not
+    // push their outcomes out of it or put his own in their place. A failed
+    // save decided nothing, so the same attempt may be repeated.
+    if (status.code() != Code::not_durable && holds_capability(*queue, request)) {
+      queue->remember(AttemptMemo{request.attempt, request.fingerprint(), request.kind, status.code(), queue->def.generation,
+                                  false, request.provenance.incarnation},
+                      config.limits.max_attempt_memo);
+    }
   }
 }
 
 Result<MutationOutcome> Fabric::apply(const MutationRequest& request) {
+  const auto* fence = std::get_if<FencePayload>(&request.payload);
+  if (fence != nullptr && fence->reason.size() > limits::kMaxReasonChars) {
+    // A longer reason would be journalled but could not be read back.
+    MutationRequest bounded = request;
+    std::get<FencePayload>(bounded.payload).reason.resize(limits::kMaxReasonChars);
+    return apply(bounded);
+  }
   std::vector<Event> events;
   MutationOutcome outcome{};
   Status status;
@@ -61,6 +86,9 @@ Status Fabric::Impl::apply_locked(const MutationRequest& request, MutationOutcom
   const Nanos now = monotonic_now();
   if (shutting_down) {
     return Status{Code::shutting_down, "fabric is shutting down"};
+  }
+  if (!healthy && !replaying) {
+    return Status{Code::not_durable, "fabric is not healthy"};
   }
 
   const Status structural = request.validate();
@@ -108,13 +136,29 @@ Status Fabric::Impl::apply_declare_locked(const MutationRequest& request,
   const auto name_it = queue_names.find(name_key(payload.resource, payload.name));
   if (name_it != queue_names.end()) {
     const QueueRecord* existing = find_queue(name_it->second);
-    if (existing != nullptr && existing->def.declared_by.publisher == request.provenance.publisher &&
-        existing->def.declared_by.sequence == request.provenance.sequence) {
+    const AttemptMemo* memo = existing != nullptr ? existing->find_attempt(request.attempt) : nullptr;
+    const bool same_attempt = memo != nullptr && memo->kind == MutationKind::declare_queue;
+    if (existing != nullptr &&
+        (same_attempt || (existing->def.declared_by.publisher == request.provenance.publisher &&
+                          existing->def.declared_by.sequence == request.provenance.sequence))) {
+      // Once the memo has moved on, the definition tells: depth and pool never
+      // change, the rest only together with the generation.
+      const QueueDefinition& def = existing->def;
+      const bool same_content =
+          same_attempt ? memo->fingerprint == request.fingerprint()
+                       : def.depth == payload.depth && def.pool == payload.pool &&
+                             (def.generation != Generation::from_value(1) ||
+                              (def.cls == payload.cls && def.thresholds == payload.thresholds && def.owner == request.principal));
+      if (!same_content) {
+        const Status status{Code::conflict, "attempt identity reused with different content"};
+        record_rejection(nullptr, request, status, "attempt-identity-conflict");
+        return status;
+      }
       // Durable idempotency: the very same declaration was already committed.
       outcome.status = Status{};
       outcome.queue = existing->def.id;
-      outcome.generation = existing->def.generation;
-      outcome.definition_generation = existing->def.generation;
+      outcome.generation = Generation::from_value(1);
+      outcome.definition_generation = Generation::from_value(1);
       outcome.attempt = request.attempt;
       outcome.lifecycle = existing->lifecycle;
       outcome.applicability = existing->applicability;
@@ -187,6 +231,15 @@ Status Fabric::Impl::apply_declare_locked(const MutationRequest& request,
   if (!replaying) {
     const ProvenanceClass provenance_class = provenance.classify(request.provenance);
     if (provenance_class != ProvenanceClass::accepted) {
+      for (const auto& entry : queues) {
+        const Provenance& declared = entry.second.def.declared_by;
+        if (provenance_class == ProvenanceClass::duplicate && declared.publisher == request.provenance.publisher &&
+            declared.incarnation == request.provenance.incarnation && declared.sequence == request.provenance.sequence) {
+          const Status status{Code::conflict, "attempt identity reused with different content"};
+          record_rejection(nullptr, request, status, "attempt-identity-conflict");
+          return status;
+        }
+      }
       const Status status{provenance_class == ProvenanceClass::duplicate ? Code::replay_detected : Code::stale_incarnation,
                           to_string(provenance_class)};
       record_rejection(nullptr, request, status, "provenance-rejected");
@@ -207,16 +260,10 @@ Status Fabric::Impl::apply_declare_locked(const MutationRequest& request,
   record.def.declared_by = request.provenance;
   record.def.declared_at = now;
 
-  if (journal != nullptr) {
-    const Status journal_status = journal_commit_locked(request);
-    if (!journal_status.ok()) {
-      record_rejection(nullptr, request, journal_status, "journal-commit-failed");
-      return journal_status;
-    }
-  } else if (config.durable) {
-    const Status status{Code::not_durable, "durable fabric requires a journal"};
-    record_rejection(nullptr, request, status, "journal-required");
-    return status;
+  const Status journal_status = journal_commit_locked(request);
+  if (!journal_status.ok()) {
+    record_rejection(nullptr, request, journal_status, journal != nullptr ? "journal-commit-failed" : "journal-required");
+    return journal_status;
   }
 
   if (!replaying) {
@@ -231,7 +278,7 @@ Status Fabric::Impl::apply_declare_locked(const MutationRequest& request,
   ++next_queue_id;
   ++resource->queue_count;
   record.remember(AttemptMemo{request.attempt, request.fingerprint(), request.kind, Code::ok, record.def.generation,
-                              journal != nullptr},
+                              journal != nullptr, request.provenance.incarnation},
                   config.limits.max_attempt_memo);
   ++record.mutation_count;
   record.last_attempt = request.attempt;
@@ -268,10 +315,29 @@ Status Fabric::Impl::apply_existing_locked(QueueRecord& queue,
                                            const MutationRequest& request,
                                            Nanos now,
                                            MutationOutcome& outcome,
-                                           std::vector<Event>& events) {
+                                           std::vector<Event>& events,
+                                           bool commits_reservation) {
   // 1. Idempotency: an attempt already recorded returns its original outcome.
-  if (const AttemptMemo* memo = queue.find_attempt(request.attempt)) {
-    if (memo->fingerprint != request.fingerprint()) {
+  const std::uint64_t fingerprint = request.fingerprint();
+  const AttemptMemo* memo = queue.find_attempt(request.attempt);
+  if (memo != nullptr && memo->fingerprint != fingerprint) {
+    // A newer incarnation restarts the sequence space of its publisher, so this
+    // is another attempt that only carries the same number. A commit that is
+    // replayed was accepted as such.
+    const bool restarted_publisher =
+        memo->incarnation.valid() && memo->incarnation < request.provenance.incarnation &&
+        request.attempt == AttemptId{request.provenance.publisher, request.provenance.sequence.value()};
+    if (replaying || restarted_publisher) {
+      memo = nullptr;
+    }
+  }
+  if (memo != nullptr) {
+    if (memo->fingerprint != fingerprint) {
+      if (!holds_capability(queue, request)) {
+        const Status status{Code::authority_denied, "capability-not-granted"};
+        record_rejection(&queue, request, status, "capability-not-granted");
+        return status;
+      }
       const Status status{Code::conflict, "attempt identity reused with different content"};
       record_rejection(&queue, request, status, "attempt-identity-conflict");
       return status;
@@ -287,8 +353,9 @@ Status Fabric::Impl::apply_existing_locked(QueueRecord& queue,
     }
     outcome.status = Status{};
     outcome.queue = queue.def.id;
-    outcome.generation = queue.def.generation;
-    outcome.definition_generation = queue.def.generation;
+    // The generation this attempt produced, not one that a later mutation made.
+    outcome.generation = memo->generation;
+    outcome.definition_generation = memo->generation;
     outcome.attempt = request.attempt;
     outcome.lifecycle = queue.lifecycle;
     outcome.applicability = queue.applicability;
@@ -347,34 +414,33 @@ Status Fabric::Impl::apply_existing_locked(QueueRecord& queue,
       record_rejection(&queue, request, status, rule);
       return status;
     }
-    const Status observed = provenance.observe(request.provenance);
-    if (!observed.ok()) {
-      record_rejection(&queue, request, observed, "provenance-rejected");
-      return observed;
-    }
   }
+  // From here on the attempt is decided and its sequence is used up, unless the
+  // decision could not be made durable.
+  const auto refuse = [&](const Status& status, const char* why) -> Status {
+    if (!replaying) {
+      (void)provenance.observe(request.provenance);
+    }
+    record_rejection(&queue, request, status, why);
+    return status;
+  };
 
   // 4. Exact-generation binding: a mutation that names a different generation
   //    than the one that is current now is stale work.
   if (!request.expected_generation.valid()) {
-    const Status status{Code::invalid_argument, "expected queue generation is required"};
-    record_rejection(&queue, request, status, "expected-generation-missing");
-    return status;
+    return refuse(Status{Code::invalid_argument, "expected queue generation is required"}, "expected-generation-missing");
   }
   if (request.expected_generation != queue.def.generation) {
-    const Status status{Code::stale_generation, "expected generation is not the current queue generation"};
-    record_rejection(&queue, request, status, "expected-generation-mismatch");
-    return status;
+    return refuse(Status{Code::stale_generation, "expected generation is not the current queue generation"},
+                  "expected-generation-mismatch");
   }
   if (!replaying && request.expected_epoch != epoch) {
-    const Status status{Code::stale_epoch, "expected epoch is not the current coordinator epoch"};
-    record_rejection(&queue, request, status, "expected-epoch-mismatch");
-    return status;
+    return refuse(Status{Code::stale_epoch, "expected epoch is not the current coordinator epoch"}, "expected-epoch-mismatch");
   }
 
   // 5. Kind-specific work on a copy for durable mutations, in place for dynamic
   //    evidence (which is not part of the durable authority set).
-  const bool durable_kind = is_durable(request.kind);
+  const bool durable_kind = is_durable(request.kind) || commits_reservation;
   QueueRecord working{};
   QueueRecord* target = &queue;
   if (durable_kind) {
@@ -385,25 +451,26 @@ Status Fabric::Impl::apply_existing_locked(QueueRecord& queue,
   const Lifecycle before_lifecycle = queue.lifecycle;
   const Generation before_generation = queue.def.generation;
   const char* rule = "applied";
+  const std::size_t events_before = events.size();
+  const std::uint64_t fence_tokens_before = fence_tokens;
   const Status applied = apply_kind_locked(*target, request, now, outcome, rule, events);
   if (!applied.ok()) {
-    record_rejection(&queue, request, applied, rule);
-    return applied;
+    return refuse(applied, rule);
   }
 
   if (durable_kind) {
-    if (journal != nullptr) {
-      const Status journal_status = journal_commit_locked(request);
-      if (!journal_status.ok()) {
-        record_rejection(&queue, request, journal_status, "journal-commit-failed");
-        return journal_status;
-      }
-    } else if (config.durable) {
-      const Status status{Code::not_durable, "durable fabric requires a journal"};
-      record_rejection(&queue, request, status, "journal-required");
-      return status;
+    const Status journal_status = journal_commit_locked(request, commits_reservation);
+    if (!journal_status.ok()) {
+      // Nothing happened, so nothing may be announced and no token is used up.
+      events.resize(events_before);
+      fence_tokens = fence_tokens_before;
+      record_rejection(&queue, request, journal_status, journal != nullptr ? "journal-commit-failed" : "journal-required");
+      return journal_status;
     }
     queue = std::move(working);
+  }
+  if (!replaying) {
+    (void)provenance.observe(request.provenance);
   }
 
   QueueRecord& published = queue;
@@ -411,8 +478,8 @@ Status Fabric::Impl::apply_existing_locked(QueueRecord& queue,
   published.last_attempt = request.attempt;
   published.last_status = Status{};
   published.last_rule = rule;
-  published.remember(AttemptMemo{request.attempt, request.fingerprint(), request.kind, Code::ok, published.def.generation,
-                                 durable_kind && journal != nullptr},
+  published.remember(AttemptMemo{request.attempt, fingerprint, request.kind, Code::ok, published.def.generation,
+                                 durable_kind && journal != nullptr, request.provenance.incarnation},
                      config.limits.max_attempt_memo);
   ++stats.mutations_applied;
   if (before_lifecycle != published.lifecycle) {

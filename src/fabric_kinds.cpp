@@ -67,15 +67,16 @@ Status Fabric::Impl::apply_kind_locked(QueueRecord& target,
         target.applicability = target.applicability | Applicability::stale;
         invalidate_occupancy(target.occupancy, Freshness::stale_generation);
         target.applied.known = false;
+        if (target.drain.in_progress()) {
+          // What the backend reported was about the previous definition.
+          target.drain.evidence = DrainEvidence{};
+          target.drain.phase = DrainPhase::requested;
+        }
         push_event(EventKind::occupancy_rejected, Code::stale_generation, detail);
       };
 
   switch (request.kind) {
     case MutationKind::validate_queue: {
-      if (target.lifecycle == Lifecycle::validated) {
-        rule = "no-op-idempotent";
-        return Status{};
-      }
       const Status transition = require_transition(Lifecycle::validated);
       if (!transition.ok()) {
         return transition;
@@ -85,16 +86,16 @@ Status Fabric::Impl::apply_kind_locked(QueueRecord& target,
         rule = "class-binding-not-exact-generation";
         return binding;
       }
+      if (target.lifecycle == Lifecycle::validated) {
+        rule = "no-op-idempotent";
+        return Status{};
+      }
       target.lifecycle = Lifecycle::validated;
       push_event(EventKind::lifecycle_changed, Code::ok, "queue validated");
       return Status{};
     }
 
     case MutationKind::activate_queue: {
-      if (target.lifecycle == Lifecycle::active) {
-        rule = "no-op-idempotent";
-        return Status{};
-      }
       const Status transition = require_transition(Lifecycle::active);
       if (!transition.ok()) {
         return transition;
@@ -104,11 +105,19 @@ Status Fabric::Impl::apply_kind_locked(QueueRecord& target,
         rule = "class-binding-not-exact-generation";
         return binding;
       }
+      if (target.lifecycle == Lifecycle::active) {
+        rule = "no-op-idempotent";
+        return Status{};
+      }
       if (!target.def.thresholds.consistent()) {
         rule = "threshold-ladder-inconsistent";
         return Status{Code::invalid_argument, rule};
       }
       target.lifecycle = Lifecycle::active;
+      if (target.drain.in_progress()) {
+        // Activating a draining queue cancels the drain.
+        target.drain = DrainState{};
+      }
       push_event(EventKind::lifecycle_changed, Code::ok, "queue activated");
       return Status{};
     }
@@ -190,8 +199,14 @@ Status Fabric::Impl::apply_kind_locked(QueueRecord& target,
         rule = "occupancy-from-superseded-epoch";
         return Status{Code::stale_epoch, rule};
       }
+      if (target.lifecycle == Lifecycle::quiesced && (sample.bytes != 0 || sample.packets != 0)) {
+        // Quiescence is occupancy proven at zero. Work in the queue needs a
+        // reactivation first.
+        rule = "quiesced-queue-refuses-nonzero-occupancy";
+        return Status{Code::lifecycle_violation, rule};
+      }
       const OccupancyPolicy policy = occupancy_policy_for(target);
-      if (sample.observed_at > now && policy.max_future_skew > 0 && sample.observed_at - now > policy.max_future_skew) {
+      if (observation_ahead_of_clock(now, sample.observed_at, policy)) {
         rule = "observation-time-ahead-of-clock";
         return Status{Code::stale_occupancy, rule};
       }
@@ -216,7 +231,13 @@ Status Fabric::Impl::apply_kind_locked(QueueRecord& target,
       target.occupancy.queue_generation = sample.queue_generation;
       target.occupancy.freshness = Freshness::fresh;
       target.occupancy.age = occupancy_age(now, sample.observed_at);
-      target.applicability = clear_flag(target.applicability, Applicability::stale);
+      // An observation that arrives after its window is recorded, but it is not
+      // fresh evidence. Neither it nor an observation under a superseded class
+      // binding ends the revalidation requirement.
+      target.occupancy.freshness = classify_freshness(target.occupancy, now, policy, target.def.generation);
+      if (target.occupancy.freshness == Freshness::fresh && check_class_binding(target.def.cls).ok()) {
+        target.applicability = clear_flag(target.applicability, Applicability::stale);
+      }
       ++stats.occupancy_accepted;
 
       if (target.drain.in_progress()) {
@@ -308,7 +329,13 @@ Status Fabric::Impl::apply_kind_locked(QueueRecord& target,
         rule = "drain-evidence-epoch-superseded";
         return Status{Code::stale_epoch, rule};
       }
+      // The zero observation is what the fabric itself ingested since the drain
+      // request. The submitter can neither claim it nor take it away.
+      const DrainEvidence observed = target.drain.evidence;
       target.drain.evidence = evidence;
+      target.drain.evidence.occupancy_zero_observed = observed.occupancy_zero_observed;
+      target.drain.evidence.zero_observed_at = observed.zero_observed_at;
+      target.drain.evidence.zero_sequence = observed.zero_sequence;
       target.drain.evidence.revalidated = true;
       target.drain.phase = DrainPhase::evidence_pending;
       rule = "drain-evidence-recorded";
@@ -324,6 +351,15 @@ Status Fabric::Impl::apply_kind_locked(QueueRecord& target,
       const Status transition = require_transition(Lifecycle::quiesced);
       if (!transition.ok()) {
         return transition;
+      }
+      if (replaying) {
+        // The evidence was complete when this mutation committed. Evidence is
+        // not journalled, so it cannot be assessed a second time.
+        target.occupancy = OccupancyState{};
+        target.lifecycle = Lifecycle::quiesced;
+        target.drain.phase = DrainPhase::completed;
+        rule = "drain-evidence-complete";
+        return Status{};
       }
       const BackendIncarnation* live = find_live_backend(target.def.resource, target.drain.evidence.backend.backend);
       const DrainAssessment assessment =
@@ -426,6 +462,11 @@ Status Fabric::Impl::apply_kind_locked(QueueRecord& target,
         rule = "acknowledgement-without-backend-identity";
         return Status{Code::invalid_argument, rule};
       }
+      const Status binding = check_class_binding(target.def.cls);
+      if (!binding.ok()) {
+        rule = "class-binding-not-exact-generation";
+        return binding;
+      }
       const BackendIncarnation* live = find_live_backend(target.def.resource, applied.backend);
       if (live == nullptr) {
         rule = "backend-incarnation-not-live";
@@ -466,27 +507,44 @@ Status Fabric::Impl::apply_replay_locked(const MutationRequest& request, Mutatio
   return status;
 }
 
-Status Fabric::Impl::journal_commit_locked(const MutationRequest& request) {
-  if (journal == nullptr) {
-    return Status{Code::not_durable, "no journal configured"};
+Status Fabric::Impl::journal_commit_locked(const MutationRequest& request, bool begin_recorded) {
+  if (replaying) {
+    return Status{};  // the record being replayed is already in the journal
+  }
+  if (journal == nullptr && !config.durable) {
+    return Status{};  // nothing to encode for a fabric that keeps no journal
   }
   const Bytes encoded = encode_mutation(request);
-  if (encoded.empty()) {
-    return Status{Code::internal, "mutation could not be encoded"};
+  const char* const refusal = "durable commit did not reach stable storage";
+  if (begin_recorded) {
+    return persist_locked({JournalRecordType::commit_mutation}, encoded, refusal);
   }
-  const Status begin = journal->append(JournalRecordType::begin_attempt, encoded);
-  if (!begin.ok()) {
-    return begin;
+  return persist_locked({JournalRecordType::begin_attempt, JournalRecordType::commit_mutation}, encoded, refusal);
+}
+
+Status Fabric::Impl::persist_locked(std::initializer_list<JournalRecordType> types,
+                                    const Bytes& payload,
+                                    const char* refusal) {
+  if (journal == nullptr) {
+    return config.durable ? Status{Code::not_durable, "durable fabric requires a journal"} : Status{};
   }
-  const Status commit = journal->append(JournalRecordType::commit_mutation, encoded);
-  if (!commit.ok()) {
-    return commit;
+  if (!healthy) {
+    return Status{Code::not_durable, "fabric is not healthy"};
   }
-  const Status sync = journal->sync();
-  if (!sync.ok()) {
-    return Status{Code::not_durable, "durable commit did not reach stable storage"};
+  if (payload.empty()) {
+    return Status{Code::internal, "durable record could not be encoded"};
   }
-  stats.journal_records += 2;
+  for (const JournalRecordType type : types) {
+    if (!journal->append(type, payload).ok()) {
+      journal->discard_unsynced();
+      return Status{Code::not_durable, refusal};
+    }
+  }
+  // A failed sync withdraws the records itself.
+  if (!journal->sync().ok()) {
+    return Status{Code::not_durable, refusal};
+  }
+  stats.journal_records += types.size();
   ++stats.journal_syncs;
   return Status{};
 }

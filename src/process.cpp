@@ -12,12 +12,14 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
+#include <cerrno>
 #include <csignal>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -27,7 +29,15 @@
 namespace qf {
 
 struct ChildProcess::Impl {
+  Impl() = default;
+  Impl(const Impl&) = delete;
+  Impl& operator=(const Impl&) = delete;
 #ifdef _WIN32
+  ~Impl() {
+    if (process != nullptr) {
+      CloseHandle(process);
+    }
+  }
   HANDLE process{nullptr};
   DWORD exit_code{0};
   bool exited{false};
@@ -37,6 +47,8 @@ struct ChildProcess::Impl {
   bool exited{false};
 #endif
 };
+
+ChildProcess::ChildProcess() = default;
 
 ChildProcess::~ChildProcess() {
   if (impl_ != nullptr && running()) {
@@ -51,6 +63,10 @@ ChildProcess::ChildProcess(ChildProcess&& other) noexcept : impl_(std::move(othe
 
 ChildProcess& ChildProcess::operator=(ChildProcess&& other) noexcept {
   if (this != &other) {
+    if (impl_ != nullptr && running()) {
+      terminate();
+      wait();
+    }
     impl_ = std::move(other.impl_);
     pid_ = other.pid_;
     other.pid_ = 0;
@@ -59,6 +75,28 @@ ChildProcess& ChildProcess::operator=(ChildProcess&& other) noexcept {
 }
 
 #ifdef _WIN32
+
+namespace {
+
+/// Quotes one argument so that the child finds exactly the same text in argv:
+/// backslashes before a quote are doubled and the quote itself is escaped.
+void append_argument(std::string& command_line, const std::string& argument) {
+  command_line.push_back('"');
+  std::size_t backslashes = 0;
+  for (const char character : argument) {
+    if (character == '\\') {
+      ++backslashes;
+      continue;
+    }
+    command_line.append(character == '"' ? 2 * backslashes + 1 : backslashes, '\\');
+    backslashes = 0;
+    command_line.push_back(character);
+  }
+  command_line.append(2 * backslashes, '\\');
+  command_line.push_back('"');
+}
+
+}  // namespace
 
 Result<ChildProcess> ChildProcess::spawn(const std::vector<std::string>& argv, const std::string& working_dir) {
   if (argv.empty()) {
@@ -69,9 +107,7 @@ Result<ChildProcess> ChildProcess::spawn(const std::vector<std::string>& argv, c
     if (!command_line.empty()) {
       command_line.push_back(' ');
     }
-    command_line.push_back('"');
-    command_line += argument;
-    command_line.push_back('"');
+    append_argument(command_line, argument);
   }
   std::vector<char> mutable_command(command_line.begin(), command_line.end());
   mutable_command.push_back('\0');
@@ -100,7 +136,9 @@ Status ChildProcess::terminate() {
   if (impl_->exited) {
     return Status{};
   }
-  if (TerminateProcess(impl_->process, 137) == FALSE) {
+  // A process that has just ended on its own refuses the call.
+  if (TerminateProcess(impl_->process, 137) == FALSE &&
+      WaitForSingleObject(impl_->process, 0) != WAIT_OBJECT_0) {
     return Status{Code::internal, "child process could not be terminated"};
   }
   return Status{};
@@ -146,12 +184,13 @@ bool ChildProcess::running() const {
   if (impl_ == nullptr || impl_->process == nullptr || impl_->exited) {
     return false;
   }
+  // The exit code alone cannot tell: a child may end with 259 (STILL_ACTIVE).
+  if (WaitForSingleObject(impl_->process, 0) == WAIT_TIMEOUT) {
+    return true;
+  }
   DWORD code = 0;
   if (GetExitCodeProcess(impl_->process, &code) == FALSE) {
     return false;
-  }
-  if (code == STILL_ACTIVE) {
-    return true;
   }
   impl_->exit_code = code;
   impl_->exited = true;
@@ -209,7 +248,11 @@ Result<int> ChildProcess::wait() {
   }
   if (!impl_->exited) {
     int status = 0;
-    if (::waitpid(impl_->pid, &status, 0) < 0) {
+    pid_t result = ::waitpid(impl_->pid, &status, 0);
+    while (result < 0 && errno == EINTR) {
+      result = ::waitpid(impl_->pid, &status, 0);
+    }
+    if (result < 0) {
       return Status{Code::internal, "waitpid failed"};
     }
     impl_->status = status;
@@ -232,7 +275,12 @@ Result<bool> ChildProcess::wait_for(std::uint32_t timeout_ms) {
     return true;
   }
   int status = 0;
-  const pid_t result = ::waitpid(impl_->pid, &status, WNOHANG);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  pid_t result = ::waitpid(impl_->pid, &status, WNOHANG);
+  while (result == 0 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    result = ::waitpid(impl_->pid, &status, WNOHANG);
+  }
   if (result == 0) {
     return false;
   }
@@ -241,7 +289,6 @@ Result<bool> ChildProcess::wait_for(std::uint32_t timeout_ms) {
   }
   impl_->status = status;
   impl_->exited = true;
-  (void)timeout_ms;
   return true;
 }
 

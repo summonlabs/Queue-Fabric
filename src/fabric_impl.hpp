@@ -5,7 +5,9 @@
 // Internal engine state. Not installed and not part of the public surface.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <initializer_list>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -48,7 +50,12 @@ struct Fabric::Impl {
   std::uint64_t next_backend_id{1};
   std::uint64_t fence_tokens{0};
 
-  FabricStats stats{};
+  /// Events are counted by the emitting threads after the lock was released,
+  /// so that one counter is atomic. All others are guarded by the lock.
+  struct Counters : FabricStats {
+    std::atomic<std::uint64_t> events_emitted{0};
+  };
+  Counters stats{};
 
   [[nodiscard]] ResourceRecord* find_resource(ResourceId id) noexcept;
   [[nodiscard]] const ResourceRecord* find_resource(ResourceId id) const noexcept;
@@ -63,12 +70,15 @@ struct Fabric::Impl {
   /// Declares a queue. Caller holds the lock.
   Status apply_declare_locked(const MutationRequest& request, Nanos now, MutationOutcome& outcome, std::vector<Event>& events);
 
-  /// Applies a mutation against an existing queue. Caller holds the lock.
+  /// Applies a mutation against an existing queue. Caller holds the lock. When
+  /// commits_reservation is set, the durable begin record was written by the
+  /// reservation and only the commit record is journalled.
   Status apply_existing_locked(QueueRecord& queue,
                                const MutationRequest& request,
                                Nanos now,
                                MutationOutcome& outcome,
-                               std::vector<Event>& events);
+                               std::vector<Event>& events,
+                               bool commits_reservation = false);
 
   /// Applies one mutation during replay or restore. Caller holds the lock.
   Status apply_replay_locked(const MutationRequest& request, MutationOutcome& outcome);
@@ -81,10 +91,20 @@ struct Fabric::Impl {
                            const char*& rule,
                            std::vector<Event>& events);
 
-  /// Writes a durable mutation to the journal (begin + commit) and syncs.
-  Status journal_commit_locked(const MutationRequest& request);
+  /// Writes a durable mutation to the journal (begin + commit) and syncs. The
+  /// begin record is left out when a reservation already wrote it.
+  Status journal_commit_locked(const MutationRequest& request, bool begin_recorded = false);
 
-  /// Records a rejected attempt in the queue memo and counters.
+  /// Appends the payload once for each record type and syncs. A save that fails
+  /// is refused with not_durable and its records are withdrawn, so that a
+  /// refused change cannot come back after a restart.
+  Status persist_locked(std::initializer_list<JournalRecordType> types, const Bytes& payload, const char* refusal);
+
+  /// True when the principal of the request holds the capability it needs.
+  [[nodiscard]] bool holds_capability(const QueueRecord& queue, const MutationRequest& request) const noexcept;
+
+  /// Records a rejected attempt in the counters and, for a caller with
+  /// authority over the queue, in the queue memo.
   void record_rejection(QueueRecord* queue, const MutationRequest& request, const Status& status, const char* rule);
 
   /// Resolves the effective occupancy policy for one queue.
@@ -118,6 +138,6 @@ struct Fabric::Impl {
 };
 
 /// Emits collected events to the sink. Must be called without holding the lock.
-void emit_events(IEventSink* sink, std::vector<Event>& events, std::uint64_t& counter);
+void emit_events(IEventSink* sink, std::vector<Event>& events, std::atomic<std::uint64_t>& counter);
 
 }  // namespace qf

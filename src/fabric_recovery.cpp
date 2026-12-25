@@ -2,6 +2,8 @@
 // Copyright 2026 Summon Software Labs.
 // SPDX-License-Identifier: Apache-2.0
 #include <algorithm>
+#include <cstddef>
+#include <limits>
 
 #include "fabric_impl.hpp"
 
@@ -25,6 +27,29 @@ Status Fabric::Impl::recover_locked(std::vector<Event>& events) {
   epoch = Epoch::from_value(1);
   coordinator_incarnation = Incarnation::from_value(1);
 
+  const auto forget = [this] {
+    resources.clear();
+    queues.clear();
+    queue_names.clear();
+    plans.clear();
+    pending.clear();
+    next_queue_id = 1;
+    fence_tokens = 0;
+  };
+  // A recovery that does not complete leaves nothing behind that could be served.
+  const auto refuse = [this, &forget](const Status& reason, const char* note) {
+    forget();
+    healthy = false;
+    recovery.status = reason;
+    recovery.note(note);
+    return reason;
+  };
+  const auto refuse_record = [this, &refuse](const char* note) {
+    ++recovery.records_corrupt;
+    return refuse(Status{Code::integrity_failure, note}, "a durable record cannot be decoded; fabric refuses to serve");
+  };
+  forget();
+
   if (journal == nullptr) {
     recovery.status = Status{};
     recovery.note("no journal configured: fabric starts empty and is not durable");
@@ -36,50 +61,70 @@ Status Fabric::Impl::recover_locked(std::vector<Event>& events) {
   recovery = journal->recovery();
   recovery.current_boot = boot;
   if (!open_status.ok()) {
-    healthy = false;
-    recovery.status = open_status;
-    recovery.note("durable state could not be loaded; fabric refuses to serve");
-    return open_status;
+    return refuse(open_status, "durable state could not be loaded; fabric refuses to serve");
   }
 
   Epoch previous_epoch = recovery.previous_epoch;
-  if (recovery.previous_boot_known) {
-    recovery.previous_boot = recovery.previous_boot;
-  }
-
-  struct RestoredResource {
-    ResourceRecord record{};
-    bool seen{false};
-  };
-
   std::unordered_map<AttemptId, MutationRequest> outstanding;
-  std::vector<MutationRequest> replay_order;
-
   EpochState epoch_state{};
   bool epoch_state_seen = false;
 
+  // State that was accepted once is restored even when the configured limits
+  // are lower today.
+  struct LimitsGuard {
+    FabricLimits& live;
+    FabricLimits configured;
+    explicit LimitsGuard(FabricLimits& target) : live(target), configured(target) {
+      live.max_queues_per_resource = std::numeric_limits<std::size_t>::max();
+      live.max_queues_total = std::numeric_limits<std::size_t>::max();
+    }
+    LimitsGuard(const LimitsGuard&) = delete;
+    LimitsGuard& operator=(const LimitsGuard&) = delete;
+    ~LimitsGuard() { live = configured; }
+  } limits_guard{config.limits};
+
+  const auto mark_backends_dead = [this] {
+    std::size_t lost = 0;
+    for (auto& entry : resources) {
+      for (auto& backend : entry.second.backends) {
+        lost += backend.alive ? 1u : 0u;
+        backend.alive = false;
+      }
+    }
+    return lost;
+  };
+
+  // Records are applied in file order: a committed mutation is replayed against
+  // the classes, pools, grants and epoch that were current when it committed,
+  // not against the ones that came after it.
   for (const auto& record : journal->records()) {
     switch (record.type) {
       case JournalRecordType::epoch_state: {
         auto decoded = decode_epoch_state(record.payload);
         if (!decoded.ok()) {
-          ++recovery.records_corrupt;
-          recovery.note("epoch state record could not be decoded");
-          break;
+          return refuse_record("epoch state record could not be decoded");
+        }
+        if (epoch_state_seen && decoded.value().boot != epoch_state.boot) {
+          // A new process life starts here: its predecessor's backends are gone.
+          mark_backends_dead();
         }
         epoch_state = decoded.value();
         epoch_state_seen = true;
+        epoch = epoch_state.epoch;
         if (epoch_state.epoch > previous_epoch) {
           previous_epoch = epoch_state.epoch;
         }
         break;
       }
       case JournalRecordType::resource_state: {
+        if (record.payload.empty()) {
+          // Earlier builds wrote these for state that did not fit into a record.
+          recovery.note("resource state record without content ignored");
+          break;
+        }
         auto decoded = decode_resource_state(record.payload);
         if (!decoded.ok()) {
-          ++recovery.records_corrupt;
-          recovery.note("resource state record could not be decoded");
-          break;
+          return refuse_record("resource state record could not be decoded");
         }
         ResourceRecord restored = std::move(decoded.value());
         resources[restored.id] = std::move(restored);
@@ -88,38 +133,21 @@ Status Fabric::Impl::recover_locked(std::vector<Event>& events) {
       case JournalRecordType::queue_state: {
         auto decoded = decode_queue_state(record.payload);
         if (!decoded.ok()) {
-          ++recovery.records_corrupt;
-          recovery.note("queue state record could not be decoded");
-          break;
+          return refuse_record("queue state record could not be decoded");
         }
         QueueRecord restored = std::move(decoded.value());
-        ++recovery.queues_restored;
-        if (restored.occupancy.present) {
-          invalidate_occupancy(restored.occupancy, Freshness::stale_restart);
-          restored.applicability = restored.applicability | Applicability::stale;
-          ++restored.staleness_events;
-          ++recovery.queues_revalidated;
+        if (restored.def.id.value() >= next_queue_id) {
+          next_queue_id = restored.def.id.value() + 1;
         }
-        if (restored.drain.phase == DrainPhase::evidence_pending || restored.drain.phase == DrainPhase::requested ||
-            restored.drain.phase == DrainPhase::completed) {
-          restored.drain.evidence.revalidated = false;
-          if (restored.drain.phase == DrainPhase::completed) {
-            restored.drain.phase = DrainPhase::evidence_pending;
-          }
-          restored.applicability = restored.applicability | Applicability::stale;
-        }
-        if (restored.applied.known) {
-          restored.applicability = restored.applicability | Applicability::stale;
-        }
+        fence_tokens = std::max(fence_tokens, restored.fence.token);
+        queue_names[name_key(restored.def.resource, restored.def.name)] = restored.def.id;
         queues[restored.def.id] = std::move(restored);
         break;
       }
       case JournalRecordType::begin_attempt: {
         auto decoded = decode_mutation(record.payload);
         if (!decoded.ok()) {
-          ++recovery.records_corrupt;
-          recovery.note("begin attempt record could not be decoded");
-          break;
+          return refuse_record("begin attempt record could not be decoded");
         }
         outstanding[decoded.value().attempt] = std::move(decoded.value());
         break;
@@ -127,12 +155,18 @@ Status Fabric::Impl::recover_locked(std::vector<Event>& events) {
       case JournalRecordType::commit_mutation: {
         auto decoded = decode_mutation(record.payload);
         if (!decoded.ok()) {
-          ++recovery.records_corrupt;
-          recovery.note("commit record could not be decoded");
-          break;
+          return refuse_record("commit record could not be decoded");
         }
-        outstanding.erase(decoded.value().attempt);
-        replay_order.push_back(std::move(decoded.value()));
+        const MutationRequest& request = decoded.value();
+        outstanding.erase(request.attempt);
+        MutationOutcome outcome{};
+        const Status replayed = apply_replay_locked(request, outcome);
+        if (!replayed.ok()) {
+          ++recovery.mutations_rejected;
+          recovery.note(std::string{"replayed mutation rejected: "} + replayed.to_string());
+        } else {
+          ++recovery.mutations_replayed;
+        }
         break;
       }
       case JournalRecordType::noop:
@@ -142,21 +176,14 @@ Status Fabric::Impl::recover_locked(std::vector<Event>& events) {
 
   // Backend liveness is never restored: an incarnation is minted per live
   // process and a restart invalidates every previous incarnation.
-  for (auto& entry : resources) {
-    for (auto& backend : entry.second.backends) {
-      if (backend.alive) {
-        backend.alive = false;
-        recovery.note("backend incarnation not restored; re-registration required");
-      }
-    }
+  if (mark_backends_dead() > 0) {
+    recovery.note("backend incarnation not restored; re-registration required");
   }
 
   // Restore durable authority under the new epoch.
   auto next_epoch = previous_epoch.valid() ? previous_epoch.next() : Result<Epoch>{Epoch::from_value(1)};
   if (!next_epoch.ok()) {
-    healthy = false;
-    recovery.status = next_epoch.status();
-    return next_epoch.status();
+    return refuse(next_epoch.status(), "coordinator epoch is exhausted");
   }
   epoch = next_epoch.value();
   coordinator_incarnation = Incarnation::from_value(epoch_state_seen ? epoch_state.coordinator_incarnation.value() + 1 : 1);
@@ -166,20 +193,6 @@ Status Fabric::Impl::recover_locked(std::vector<Event>& events) {
   }
   recovery.previous_epoch = previous_epoch;
   recovery.current_epoch = epoch;
-  rebuild_indexes_locked();
-
-  // Replay committed mutations in file order. The durable snapshot already
-  // reflects everything before the first commit record.
-  for (const auto& request : replay_order) {
-    MutationOutcome outcome{};
-    const Status status = apply_replay_locked(request, outcome);
-    if (!status.ok()) {
-      ++recovery.mutations_rejected;
-      recovery.note(std::string{"replayed mutation rejected: "} + status.to_string());
-    } else {
-      ++recovery.mutations_replayed;
-    }
-  }
 
   // Every queue restored from durable state requires revalidation of its
   // dynamic evidence: occupancy freshness, backend acknowledgements and drain
@@ -188,6 +201,18 @@ Status Fabric::Impl::recover_locked(std::vector<Event>& events) {
     QueueRecord& queue = entry.second;
     if (queue.occupancy.present) {
       invalidate_occupancy(queue.occupancy, Freshness::stale_restart);
+    }
+    if (queue.drain.phase != DrainPhase::idle) {
+      queue.drain.evidence.revalidated = false;
+      // Quiescence is committed state; only an open drain asks for evidence again.
+      if (queue.drain.phase == DrainPhase::completed && queue.lifecycle != Lifecycle::quiesced) {
+        queue.drain.phase = DrainPhase::evidence_pending;
+      }
+      if (queue.drain.in_progress()) {
+        // The stored time belongs to the clock of the previous process. Every
+        // observation of this one is made after the request.
+        queue.drain.requested_at = monotonic_now();
+      }
     }
     queue.applicability = queue.applicability | Applicability::stale;
     ++queue.staleness_events;
@@ -213,9 +238,7 @@ Status Fabric::Impl::recover_locked(std::vector<Event>& events) {
 
   const Status header = journal->write_header(boot, epoch);
   if (!header.ok()) {
-    healthy = false;
-    recovery.status = header;
-    return header;
+    return refuse(header, "journal header could not be written");
   }
   if (recovery.records_truncated > 0) {
     const Status truncated = journal->truncate_to_valid_prefix();
@@ -223,11 +246,25 @@ Status Fabric::Impl::recover_locked(std::vector<Event>& events) {
       recovery.note("torn tail could not be truncated; appends continue after the valid prefix");
     }
   }
-  const Status epoch_record = append_epoch_state_locked();
+  Status epoch_record = append_epoch_state_locked();
+  if (epoch_record.code() == Code::capacity_exceeded) {
+    // The journal was full when the last process ended. The compacted state
+    // carries the new epoch and makes room again.
+    std::vector<JournalRecord> snapshot;
+    build_snapshot_locked(snapshot);
+    epoch_record = journal->rewrite(snapshot);
+    if (epoch_record.ok()) {
+      stats.journal_records += snapshot.size();
+      recovery.note("journal was full and has been compacted");
+    } else if (recovery.header_valid) {
+      // The header carries the new epoch as well, so the state can be served;
+      // new durable work is refused until there is room.
+      epoch_record = journal->sync();
+      recovery.note("journal is full: new durable mutations are refused");
+    }
+  }
   if (!epoch_record.ok()) {
-    healthy = false;
-    recovery.status = epoch_record;
-    return epoch_record;
+    return refuse(epoch_record, "advanced epoch is not durable; fabric refuses to serve");
   }
 
   recovery.status = Status{};
@@ -382,6 +419,9 @@ Status Fabric::compact() {
   }
   if (impl_->shutting_down) {
     return Status{Code::shutting_down, "fabric is shutting down"};
+  }
+  if (!impl_->recovery.status.ok()) {
+    return Status{Code::not_durable, "durable state was not recovered; compaction refused"};
   }
   if (!impl_->plans.empty()) {
     return Status{Code::busy, "compaction refused while backend attempts are reserved"};

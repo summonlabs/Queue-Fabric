@@ -63,11 +63,16 @@ struct Explanation {
   std::string stale_reason{};
   std::string fence_reason{};
   std::string failure_reason{};
+  /// Principal that principal_capabilities belongs to.
+  OwnerId principal{};
+  /// Complete authority vector of the resource: epoch, owner and every grant.
+  AuthorityVector authority{};
 
   /// Bounded, stable human-readable rendering (never exceeds kMaxExplainBytes).
+  /// Names and reasons are escaped, so they can add neither a line nor a field.
   [[nodiscard]] std::string render() const;
 
-  /// Machine-readable single-line summary.
+  /// Machine-readable single-line summary (a JSON object with escaped text).
   [[nodiscard]] std::string to_json_like() const;
 };
 

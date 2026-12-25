@@ -30,7 +30,8 @@ struct CoordinatorConfig {
   /// the fabric must be configured non-durable.
   std::string journal_path{};
   bool sync_on_commit{true};
-  /// Liveness deadline for a handshaken connection that has stopped sending.
+  /// Liveness deadline for a handshaken connection that has stopped sending,
+  /// and for a new connection that is not admitted. Zero disables it.
   Nanos heartbeat_deadline{5000000000ll};
   std::size_t max_connections{limits::kMaxConnections};
   std::size_t max_frames_per_cycle{512};

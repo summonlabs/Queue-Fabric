@@ -10,6 +10,9 @@
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #else
 #include <unistd.h>
@@ -133,6 +136,19 @@ std::uint64_t derive_boot_seed(const void* instance) noexcept {
 
 Fabric::Fabric(FabricConfig config, IClock& clock, IJournal* journal, IEventSink* sink) : impl_(new Impl()) {
   impl_->config = std::move(config);
+  // The bounds of limits.hpp are hard: a store written with more could not be
+  // read back, so a configuration can only lower them.
+  FabricLimits& bounds = impl_->config.limits;
+  bounds.max_resources = std::min(bounds.max_resources, limits::kMaxResources);
+  bounds.max_queues_per_resource = std::min(bounds.max_queues_per_resource, limits::kMaxQueuesPerResource);
+  bounds.max_classes_per_resource = std::min(bounds.max_classes_per_resource, limits::kMaxClassesPerResource);
+  bounds.max_pools_per_resource = std::min(bounds.max_pools_per_resource, limits::kMaxPoolsPerResource);
+  bounds.max_grants_per_resource = std::min(bounds.max_grants_per_resource, limits::kMaxGrantsPerResource);
+  bounds.max_attempt_memo = std::min(bounds.max_attempt_memo, limits::kMaxAttemptMemoPerQueue);
+  bounds.max_pending_attempts = std::min(bounds.max_pending_attempts, limits::kMaxPendingAttempts);
+  bounds.max_queues_total = std::min(bounds.max_queues_total, limits::kMaxQueuesTotal);
+  impl_->config.policy.max_drain_evidence_records =
+      std::min(impl_->config.policy.max_drain_evidence_records, limits::kMaxDrainEvidenceRecords);
   impl_->clock = &clock;
   impl_->journal = journal;
   impl_->sink = sink;
@@ -146,16 +162,16 @@ Fabric::~Fabric() {
 }
 
 /// Event emission happens strictly outside the fabric lock.
-void emit_events(IEventSink* sink, std::vector<Event>& events, std::uint64_t& counter) {
+void emit_events(IEventSink* sink, std::vector<Event>& events, std::atomic<std::uint64_t>& counter) {
   if (sink == nullptr) {
-    counter += events.size();
+    counter.fetch_add(events.size(), std::memory_order_relaxed);
     events.clear();
     return;
   }
   for (const auto& event : events) {
     sink->on_event(event);
   }
-  counter += events.size();
+  counter.fetch_add(events.size(), std::memory_order_relaxed);
   events.clear();
 }
 
@@ -171,6 +187,11 @@ MutationRequest make_request(MutationKind kind, const MutationContext& ctx, Queu
   request.provenance = ctx.provenance;
   request.attempt = AttemptId{ctx.provenance.publisher, ctx.provenance.sequence.value()};
   return request;
+}
+
+/// True when both name the same publication of the same publisher life.
+bool same_declaration(const Provenance& a, const Provenance& b) noexcept {
+  return a.publisher == b.publisher && a.incarnation == b.incarnation && a.boot == b.boot && a.sequence == b.sequence;
 }
 
 }  // namespace
@@ -219,24 +240,10 @@ Result<ResourceId> Fabric::declare_resource(std::string_view name, OwnerId owner
     record.declared_by = provenance;
     record.declared_at = impl_->monotonic_now();
 
-    if (impl_->journal != nullptr) {
-      const Bytes encoded = encode_resource_state(record);
-      if (encoded.empty()) {
-        return Status{Code::internal, "resource state could not be encoded"};
-      }
-      Status append = impl_->journal->append(JournalRecordType::resource_state, encoded);
-      if (!append.ok()) {
-        return append;
-      }
-      Status sync = impl_->journal->sync();
-      if (!sync.ok()) {
-        impl_->healthy = false;
-        return Status{Code::not_durable, "resource state is not durable"};
-      }
-      ++impl_->stats.journal_records;
-      ++impl_->stats.journal_syncs;
-    } else if (impl_->config.durable) {
-      return Status{Code::not_durable, "durable fabric requires a journal"};
+    const Status saved =
+        impl_->persist_locked({JournalRecordType::resource_state}, encode_resource_state(record), "resource state is not durable");
+    if (!saved.ok()) {
+      return saved;
     }
 
     ++impl_->next_resource_id;
@@ -285,35 +292,26 @@ Status Fabric::grant_capabilities(ResourceId resource,
       return Status{Code::invalid_argument, "grantee identity is required"};
     }
     ResourceRecord updated = *record;
-    bool replaced = false;
-    for (auto& grant : updated.authority.grants) {
-      if (grant.owner == grantee) {
-        grant.capabilities = capabilities;
-        replaced = true;
-        break;
+    auto& grants = updated.authority.grants;
+    const auto held = std::find_if(grants.begin(), grants.end(),
+                                   [&](const AuthorityGrant& grant) { return grant.owner == grantee; });
+    if (capabilities == 0) {
+      // A withdrawn grant must not keep its place in the bounded vector.
+      if (held != grants.end()) {
+        grants.erase(held);
       }
-    }
-    if (!replaced) {
-      if (updated.authority.grants.size() >= impl_->config.limits.max_grants_per_resource) {
+    } else if (held != grants.end()) {
+      held->capabilities = capabilities;
+    } else {
+      if (grants.size() >= impl_->config.limits.max_grants_per_resource) {
         return Status{Code::capacity_exceeded, "capability grant capacity is exhausted"};
       }
-      updated.authority.grants.push_back(AuthorityGrant{grantee, capabilities});
+      grants.push_back(AuthorityGrant{grantee, capabilities});
     }
-    if (impl_->journal != nullptr) {
-      const Bytes encoded = encode_resource_state(updated);
-      Status append = impl_->journal->append(JournalRecordType::resource_state, encoded);
-      if (!append.ok()) {
-        return append;
-      }
-      Status sync = impl_->journal->sync();
-      if (!sync.ok()) {
-        impl_->healthy = false;
-        return Status{Code::not_durable, "capability grant is not durable"};
-      }
-      ++impl_->stats.journal_records;
-      ++impl_->stats.journal_syncs;
-    } else if (impl_->config.durable) {
-      return Status{Code::not_durable, "durable fabric requires a journal"};
+    const Status saved =
+        impl_->persist_locked({JournalRecordType::resource_state}, encode_resource_state(updated), "capability grant is not durable");
+    if (!saved.ok()) {
+      return saved;
     }
     *record = std::move(updated);
     Event event{};
@@ -347,6 +345,9 @@ Result<ClassId> Fabric::declare_class(ResourceId resource,
     if (name.empty() || name.size() > limits::kMaxNameChars) {
       return Status{Code::out_of_range, "class name length is out of range"};
     }
+    if (qos.group.size() > limits::kMaxNameChars) {
+      return Status{Code::out_of_range, "class policy group length is out of range"};
+    }
     ResourceRecord* record = impl_->find_resource(resource);
     if (record == nullptr) {
       return Status{Code::not_found, "resource is not declared"};
@@ -366,7 +367,16 @@ Result<ClassId> Fabric::declare_class(ResourceId resource,
       }
     }
     ClassId class_id{};
+    std::uint64_t next_class_id = 0;
     if (existing != nullptr) {
+      if (same_declaration(existing->declared_by, provenance)) {
+        // A repeated declaration must not advance the generation again: that
+        // would take the exact binding away from every bound queue.
+        if (existing->priority != priority || !(existing->qos == qos)) {
+          return Status{Code::conflict, "class declaration identity reused with different content"};
+        }
+        return existing->id;
+      }
       auto next = existing->generation.next();
       if (!next.ok()) {
         return next.status();
@@ -374,6 +384,7 @@ Result<ClassId> Fabric::declare_class(ResourceId resource,
       existing->generation = next.value();
       existing->priority = priority;
       existing->qos = qos;
+      existing->declared_by = provenance;
       class_id = existing->id;
     } else {
       if (updated.classes.size() >= impl_->config.limits.max_classes_per_resource) {
@@ -388,7 +399,7 @@ Result<ClassId> Fabric::declare_class(ResourceId resource,
       entry.generation = Generation::from_value(1);
       entry.declared_by = provenance;
       class_id = entry.id;
-      ++impl_->next_class_id;
+      next_class_id = impl_->next_class_id + 1;
       updated.classes.push_back(std::move(entry));
     }
     auto resource_generation = updated.generation.next();
@@ -397,21 +408,13 @@ Result<ClassId> Fabric::declare_class(ResourceId resource,
     }
     updated.generation = resource_generation.value();
 
-    if (impl_->journal != nullptr) {
-      const Bytes encoded = encode_resource_state(updated);
-      Status append = impl_->journal->append(JournalRecordType::resource_state, encoded);
-      if (!append.ok()) {
-        return append;
-      }
-      Status sync = impl_->journal->sync();
-      if (!sync.ok()) {
-        impl_->healthy = false;
-        return Status{Code::not_durable, "class state is not durable"};
-      }
-      ++impl_->stats.journal_records;
-      ++impl_->stats.journal_syncs;
-    } else if (impl_->config.durable) {
-      return Status{Code::not_durable, "durable fabric requires a journal"};
+    const Status saved =
+        impl_->persist_locked({JournalRecordType::resource_state}, encode_resource_state(updated), "class state is not durable");
+    if (!saved.ok()) {
+      return saved;
+    }
+    if (next_class_id != 0) {
+      impl_->next_class_id = next_class_id;
     }
 
     // Publish only after the durable write succeeded: every queue bound to a
@@ -482,13 +485,21 @@ Result<PoolId> Fabric::declare_pool(ResourceId resource,
       }
     }
     PoolId pool_id{};
+    std::uint64_t next_pool_id = 0;
     if (existing != nullptr) {
+      if (same_declaration(existing->declared_by, provenance)) {
+        if (existing->capacity_bytes != capacity_bytes) {
+          return Status{Code::conflict, "pool declaration identity reused with different content"};
+        }
+        return existing->id;
+      }
       auto next = existing->generation.next();
       if (!next.ok()) {
         return next.status();
       }
       existing->generation = next.value();
       existing->capacity_bytes = capacity_bytes;
+      existing->declared_by = provenance;
       pool_id = existing->id;
     } else {
       if (updated.pools.size() >= impl_->config.limits.max_pools_per_resource) {
@@ -502,24 +513,16 @@ Result<PoolId> Fabric::declare_pool(ResourceId resource,
       entry.generation = Generation::from_value(1);
       entry.declared_by = provenance;
       pool_id = entry.id;
-      ++impl_->next_pool_id;
+      next_pool_id = impl_->next_pool_id + 1;
       updated.pools.push_back(std::move(entry));
     }
-    if (impl_->journal != nullptr) {
-      const Bytes encoded = encode_resource_state(updated);
-      Status append = impl_->journal->append(JournalRecordType::resource_state, encoded);
-      if (!append.ok()) {
-        return append;
-      }
-      Status sync = impl_->journal->sync();
-      if (!sync.ok()) {
-        impl_->healthy = false;
-        return Status{Code::not_durable, "pool state is not durable"};
-      }
-      ++impl_->stats.journal_records;
-      ++impl_->stats.journal_syncs;
-    } else if (impl_->config.durable) {
-      return Status{Code::not_durable, "durable fabric requires a journal"};
+    const Status saved =
+        impl_->persist_locked({JournalRecordType::resource_state}, encode_resource_state(updated), "pool state is not durable");
+    if (!saved.ok()) {
+      return saved;
+    }
+    if (next_pool_id != 0) {
+      impl_->next_pool_id = next_pool_id;
     }
     *record = std::move(updated);
     Event event{};
@@ -565,8 +568,15 @@ Result<BackendId> Fabric::register_backend(ResourceId resource,
     BackendId backend_id{};
     // A registration always mints a new backend incarnation: an incarnation is
     // minted per live backend process, never reused across restarts.
-    if (record->backends.size() >= impl_->config.limits.max_resources) {
-      return Status{Code::capacity_exceeded, "backend capacity is exhausted"};
+    ResourceRecord updated = *record;
+    if (updated.backends.size() >= impl_->config.limits.max_resources) {
+      // Dead incarnations never return, so the oldest of them gives its place.
+      const auto dead = std::find_if(updated.backends.begin(), updated.backends.end(),
+                                     [](const BackendIncarnation& candidate) { return !candidate.alive; });
+      if (dead == updated.backends.end()) {
+        return Status{Code::capacity_exceeded, "backend capacity is exhausted"};
+      }
+      updated.backends.erase(dead);
     }
     BackendIncarnation entry{};
     entry.backend = BackendId::from_value(impl_->next_backend_id);
@@ -576,25 +586,15 @@ Result<BackendId> Fabric::register_backend(ResourceId resource,
     entry.registered_at = now;
     entry.alive = true;
     backend_id = entry.backend;
-    ++impl_->next_backend_id;
-    record->backends.push_back(entry);
+    updated.backends.push_back(entry);
 
-    if (impl_->journal != nullptr) {
-      const Bytes encoded = encode_resource_state(*record);
-      Status append = impl_->journal->append(JournalRecordType::resource_state, encoded);
-      if (!append.ok()) {
-        return append;
-      }
-      Status sync = impl_->journal->sync();
-      if (!sync.ok()) {
-        impl_->healthy = false;
-        return Status{Code::not_durable, "backend registration is not durable"};
-      }
-      ++impl_->stats.journal_records;
-      ++impl_->stats.journal_syncs;
-    } else if (impl_->config.durable) {
-      return Status{Code::not_durable, "durable fabric requires a journal"};
+    const Status saved =
+        impl_->persist_locked({JournalRecordType::resource_state}, encode_resource_state(updated), "backend registration is not durable");
+    if (!saved.ok()) {
+      return saved;
     }
+    ++impl_->next_backend_id;
+    *record = std::move(updated);
 
     Event event{};
     event.kind = EventKind::backend_registered;
@@ -638,19 +638,10 @@ Status Fabric::mark_backend_dead(BackendId backend, Incarnation incarnation, Own
             break;
           }
         }
-        if (impl_->journal != nullptr) {
-          const Bytes encoded = encode_resource_state(updated);
-          Status append = impl_->journal->append(JournalRecordType::resource_state, encoded);
-          if (!append.ok()) {
-            return append;
-          }
-          Status sync = impl_->journal->sync();
-          if (!sync.ok()) {
-            impl_->healthy = false;
-            return Status{Code::not_durable, "backend death is not durable"};
-          }
-          ++impl_->stats.journal_records;
-          ++impl_->stats.journal_syncs;
+        const Status saved = impl_->persist_locked({JournalRecordType::resource_state}, encode_resource_state(updated),
+                                                   "backend death is not durable");
+        if (!saved.ok()) {
+          return saved;
         }
         record = std::move(updated);
         Event event{};
@@ -791,6 +782,7 @@ std::vector<BackendPlan> Fabric::pending_plans() const {
 FabricStats Fabric::stats() const {
   std::lock_guard<std::mutex> lock(impl_->mutex);
   FabricStats out = impl_->stats;
+  out.events_emitted = impl_->stats.events_emitted.load(std::memory_order_relaxed);
   out.resources = impl_->resources.size();
   out.queues = impl_->queues.size();
   out.pending_attempts = impl_->pending.size();

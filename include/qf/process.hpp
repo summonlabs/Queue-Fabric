@@ -19,7 +19,7 @@ namespace qf {
 /// incarnation fencing, epoch advancement and crash recovery.
 class ChildProcess {
  public:
-  ChildProcess() = default;
+  ChildProcess();
   ~ChildProcess();
 
   ChildProcess(const ChildProcess&) = delete;

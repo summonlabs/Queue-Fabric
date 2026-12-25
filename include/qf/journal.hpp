@@ -95,6 +95,11 @@ class IJournal {
   /// Flushes everything appended so far to stable storage.
   virtual Status sync() = 0;
 
+  /// Withdraws every record appended since the last successful sync(). For a
+  /// transaction that is refused after some of its records were appended. A
+  /// failed sync() withdraws them itself.
+  virtual void discard_unsynced() noexcept {}
+
   /// Atomically replaces the store contents with the given records (compaction).
   virtual Status rewrite(std::span<const JournalRecord> records) = 0;
 
@@ -130,6 +135,9 @@ struct JournalConfig {
 /// payload. A short or corrupt trailing record is treated as a torn write and
 /// dropped with a report; corruption followed by further valid records is an
 /// integrity failure and is surfaced as such.
+///
+/// An open journal has one owner: others may read the file, a second open() is
+/// refused as busy.
 class FileJournal final : public IJournal {
  public:
   explicit FileJournal(JournalConfig config);
@@ -140,16 +148,17 @@ class FileJournal final : public IJournal {
   [[nodiscard]] const RecoveryReport& recovery() const noexcept override;
   Status append(JournalRecordType type, std::span<const std::byte> payload) override;
   Status sync() override;
+  void discard_unsynced() noexcept override;
   Status rewrite(std::span<const JournalRecord> records) override;
   void close() noexcept override;
   [[nodiscard]] std::string describe() const override;
 
   /// Persists the header (boot/epoch) after recovery advances the epoch.
-  Status write_header(const BootId& boot, Epoch epoch);
+  Status write_header(const BootId& boot, Epoch epoch) override;
 
   /// Drops the tail of the file at the last valid record boundary. Used after a
   /// torn write is detected so that subsequent appends are contiguous.
-  Status truncate_to_valid_prefix();
+  Status truncate_to_valid_prefix() override;
 
  private:
   struct Impl;
@@ -169,6 +178,7 @@ class MemoryJournal final : public IJournal {
   [[nodiscard]] const RecoveryReport& recovery() const noexcept override;
   Status append(JournalRecordType type, std::span<const std::byte> payload) override;
   Status sync() override;
+  void discard_unsynced() noexcept override;
   Status rewrite(std::span<const JournalRecord> records) override;
   void close() noexcept override;
   [[nodiscard]] std::string describe() const override;
@@ -177,6 +187,7 @@ class MemoryJournal final : public IJournal {
 
  private:
   std::vector<JournalRecord> records_{};
+  std::size_t synced_records_{0};
   RecoveryReport report_{};
   bool sync_failure_{false};
   bool open_{false};

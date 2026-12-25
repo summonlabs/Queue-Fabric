@@ -30,12 +30,16 @@ ThresholdEvaluation evaluate_thresholds(const Thresholds& thresholds,
   if (!evidence_fresh) {
     out.band = ThresholdBand::unknown;
     out.admission_authorized = false;
+    out.headroom_bytes = 0;
     out.code = Code::stale_occupancy;
     out.rule = "stale-evidence-cannot-authorize-admission";
     return out;
   }
 
-  const bool bytes_over = observed_bytes > thresholds.max_occupancy_bytes;
+  // A maximum of zero is not configured: nothing is admitted against it, and
+  // nothing can lie above it.
+  const bool limited = thresholds.max_occupancy_bytes != 0;
+  const bool bytes_over = limited && observed_bytes > thresholds.max_occupancy_bytes;
   const bool packets_over = thresholds.max_packets != 0 && observed_packets > thresholds.max_packets;
   if (bytes_over || packets_over) {
     out.band = ThresholdBand::exceeded;
@@ -48,10 +52,17 @@ ThresholdEvaluation evaluate_thresholds(const Thresholds& thresholds,
     out.band = ThresholdBand::at_limit;
     out.admission_authorized = false;
     out.code = Code::threshold_exceeded;
-    out.rule = "occupancy-at-configured-maximum";
+    out.rule = limited ? "occupancy-at-configured-maximum" : "no-occupancy-maximum-configured";
     return out;
   }
-  if (observed_bytes >= thresholds.high_watermark_bytes) {
+  if (thresholds.max_packets != 0 && observed_packets >= thresholds.max_packets) {
+    out.band = ThresholdBand::at_limit;
+    out.admission_authorized = false;
+    out.code = Code::threshold_exceeded;
+    out.rule = "packets-at-configured-maximum";
+    return out;
+  }
+  if (thresholds.high_watermark_bytes != 0 && observed_bytes >= thresholds.high_watermark_bytes) {
     out.band = ThresholdBand::above_high;
     out.admission_authorized = true;
     out.code = Code::ok;

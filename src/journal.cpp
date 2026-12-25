@@ -35,6 +35,7 @@ MemoryJournal::~MemoryJournal() = default;
 Status MemoryJournal::open() {
   open_ = true;
   records_.clear();
+  synced_records_ = 0;
   report_ = RecoveryReport{};
   report_.journal_present = false;
   report_.header_valid = true;
@@ -52,6 +53,9 @@ Status MemoryJournal::append(JournalRecordType type, std::span<const std::byte> 
   if (!open_) {
     return Status{Code::internal, "journal is not open"};
   }
+  if (payload.empty() && type != JournalRecordType::noop) {
+    return Status{Code::capacity_exceeded, "state does not fit into one durable record"};
+  }
   if (payload.size() > limits::kMaxJournalRecordBytes) {
     return Status{Code::capacity_exceeded, "record exceeds maximum size"};
   }
@@ -64,13 +68,27 @@ Status MemoryJournal::append(JournalRecordType type, std::span<const std::byte> 
 
 Status MemoryJournal::sync() {
   if (sync_failure_) {
+    discard_unsynced();
     return Status{Code::not_durable, "injected sync failure"};
   }
+  synced_records_ = records_.size();
   return Status{};
 }
 
+void MemoryJournal::discard_unsynced() noexcept {
+  while (records_.size() > synced_records_) {
+    records_.pop_back();
+  }
+}
+
 Status MemoryJournal::rewrite(std::span<const JournalRecord> records) {
+  for (const auto& record : records) {
+    if (record.payload.empty() && record.type != JournalRecordType::noop) {
+      return Status{Code::not_durable, "compaction failed; original journal retained"};
+    }
+  }
   records_.assign(records.begin(), records.end());
+  synced_records_ = records_.size();
   return Status{};
 }
 
